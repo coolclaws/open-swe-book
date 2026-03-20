@@ -73,6 +73,48 @@ def main():
 
 ## 异步模式在代码库中的体现
 
+### 核心流程
+
+下面的 ASCII 图展示了 Python asyncio 事件循环驱动 Open-SWE 异步执行的核心流程：
+
+```
++----------------+
+|  Event Loop    |
+| (asyncio.run)  |
++-------+--------+
+        |
+        v
++-------+--------+     +------------------+
+| Schedule       |     |                  |
+| Coroutine      +---->+ await I/O        |
+| (e.g. call_llm)|     | (LLM API / disk) |
++----------------+     +--------+---------+
+                                |
+            [I/O pending]       |
+                |               |
+                v               |
++---------------+---+           |
+| Event Loop runs   |           |
+| other ready       |           |
+| coroutines        |           |
++---------------+---+           |
+                |               |
+                v               v
+        +-------+--------+-----+------+
+        | I/O completes, resume       |
+        | original coroutine          |
+        +-------+---------------------+
+                |
+                v
+        +-------+--------+
+        | Return result  |
+        | or schedule    |
+        | next await     |
+        +----------------+
+```
+
+这个循环的关键在于：当一个协程 `await` 某个 I/O 操作时，事件循环不会空转等待，而是切换到其他就绪的协程继续执行。对于 Open-SWE 来说，这意味着在等待 LLM API 响应的 3-8 秒窗口里，事件循环可以同时处理文件读取、日志写入或其他并发的工具调用。
+
 ### 模式一：异步工具执行
 
 ```python
@@ -353,6 +395,8 @@ async def parse_ast(file_content: str):
 ```
 
 **为什么这么设计？** `asyncio.to_thread` 将同步函数放到线程池中执行，从事件循环的视角看它就是一个普通的异步操作。这是 Python 3.9+ 提供的标准桥接方案，比手动管理 `concurrent.futures.ThreadPoolExecutor` 更简洁。Open-SWE 将这个模式封装在 `run_sync_in_thread` 中，统一了整个代码库中同步-异步桥接的方式。
+
+**设计取舍：** Open-SWE 选择 async-first 而非 sync-first 的架构，是一个影响深远的决策。sync-first 方案的优势在于代码更简单直观、调试更容易、对开发者的异步编程经验无要求，并且可以在后期通过线程池或 `concurrent.futures` 逐步引入并发。然而，在一个已经以同步方式构建的代码库中"渐进式"引入异步是极其痛苦的——`async` 的传染性意味着一旦底层函数变为异步，所有调用者都必须跟着改变。Open-SWE 从项目初期就选择 async-first，避免了这种"异步改造"的痛苦。代价是所有贡献者都必须熟悉 `async/await`、`asyncio.gather`、取消传播等概念，入门门槛更高。但考虑到编码 Agent 超过 90% 的时间花在 I/O 等待上，async-first 带来的并发能力不是锦上添花，而是性能的刚需。
 
 ## 性能影响的实际度量
 

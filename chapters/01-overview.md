@@ -130,6 +130,8 @@ async def evaluate_on_swe_bench(
 
 从设计之初，Open-SWE 就内建了评估基础设施。这不是事后补充的功能，而是驱动整个项目发展的核心机制。每一次架构变更、每一个新工具的添加、每一次 Prompt 的调整，都可以通过 SWE-bench 上的通过率来量化其影响。
 
+**设计取舍：** 四大核心原则——Async-First、LangGraph-Based、Tool-Oriented、Evaluatable——并非没有代价。Async-First 增加了代码的心智负担，对贡献者的 Python 异步编程能力提出了更高要求；LangGraph-Based 引入了对特定框架的强绑定，如果 LangGraph API 发生破坏性变更，迁移成本不可忽视；Tool-Oriented 带来了间接性开销，每次操作都经过工具抽象层会增加延迟和 Token 消耗；Evaluatable 要求维护评估基础设施，这本身是一笔持续投入。之所以接受这些代价，是因为在自主编码 Agent 这个领域，**可控性和可验证性比开发效率更重要**——一个无法评估的 Agent 改进是盲目的，一个无法调试的 Agent 行为是危险的。这四个原则共同确保了 Open-SWE 在快速迭代中不会失去对 Agent 行为的掌控。
+
 ## 目标用户
 
 Open-SWE 的设计面向三类主要用户：
@@ -169,6 +171,40 @@ def build_agent_graph() -> StateGraph:
 ```
 
 这个状态图定义了 Open-SWE 的核心工作流：先规划（planner），再执行（agent + tools 循环），直到任务完成或达到终止条件。后续章节将深入每一个节点的内部实现。
+
+### 核心流程
+
+下面的 ASCII 图展示了 Open-SWE Agent 状态图的完整执行流程。入口从 Planner 开始，经过 Agent 与 Tools 的循环迭代，最终到达 END 节点：
+
+```
++----------+     +----------+     +----------+
+|          |     |          |     |          |
+| Planner  +---->+  Agent   +---->+  Tools   |
+|          |     |          |     |          |
++----------+     +----+-----+     +-----+----+
+                      |                 |
+                      |   +-------------+
+                      |   |  tool results
+                      |   v
+                      +---+ (loop back)
+                      |
+                 [no tool calls
+                  or limit reached]
+                      |
+                      v
+                 +----+-----+
+                 |          |
+                 |   END    |
+                 |          |
+                 +----------+
+```
+
+流程要点：
+
+1. **Planner** 节点仅执行一次，生成任务计划并注入 SystemMessage
+2. **Agent** 节点调用 LLM 决策——产生 tool calls 则转到 Tools，否则结束
+3. **Tools** 节点并发执行工具调用，将结果以 ToolMessage 返回给 Agent
+4. Agent 与 Tools 形成 ReAct 循环，直到任务完成或触发安全终止条件
 
 ## 本章小结
 

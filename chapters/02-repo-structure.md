@@ -350,6 +350,38 @@ prompts/ ← agent/ → graph/
 
 **为什么这么设计？** 这种依赖结构确保了修改的局部性。当你修改一个 Prompt 模板时，只有 `agent/` 受影响。当你添加一个新工具时，只需要在 `tools/` 和 `registry.py` 中操作，不需要修改图的定义或 Agent 的核心逻辑。这种关注点分离（Separation of Concerns）是大型软件项目可维护性的基石。
 
+### 模块关系
+
+下面的 ASCII 图以树状结构展示了 6 个子模块及其依赖方向（箭头表示"依赖于"）：
+
+```
+open_swe/
+├── utils/           ← 最稳定层，无内部依赖
+│
+├── prompts/         ← 纯数据模块，无内部依赖
+│
+├── tools/           ── depends on ──> utils/
+│
+├── agent/           ── depends on ──> tools/
+│                    ── depends on ──> prompts/
+│
+├── graph/           ── depends on ──> agent/ (nodes, state)
+│
+└── evaluation/      ── depends on ──> agent/ (run_agent)
+
+依赖方向总览：
+
+  graph/ ──+
+           |
+           v
+prompts/ ← agent/ ──> tools/ ──> utils/
+              |
+              v
+         evaluation/
+```
+
+**设计取舍：** "依赖指向稳定"是 Robert C. Martin 在《Clean Architecture》中提出的稳定依赖原则（Stable Dependencies Principle）。Open-SWE 严格遵循这一原则：高频变更的模块（如 `prompts/`、`agent/`）依赖低频变更的模块（如 `utils/`、`tools/`），而不是反过来。替代方案是采用"中心辐射"（hub-and-spoke）模式，让所有模块都依赖一个中央核心模块。这种方案在小项目中更简单，但随着功能增长，中央模块会成为变更热点，每次修改都可能影响所有依赖者。Open-SWE 选择的分层依赖方案虽然前期需要更多的模块划分思考，但换来了长期的修改局部性——改一个 Prompt 不会触发工具模块的重新测试，加一个工具不会影响图的拓扑定义。
+
 ## 测试组织
 
 ```python

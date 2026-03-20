@@ -14,6 +14,19 @@ Open-SWE 将这个规划过程显式化，作为 Agent 状态图中的第一个�
 
 ## 规划的 Prompt 工程
 
+### 核心流程
+
+规划节点在 Agent 状态图中的执行流程如下：
+
+```
+Task Input
+  +---> Repo Structure Scan
+          +---> Planner Prompt Build
+                  +---> LLM Call (temperature=0.0)
+                          +---> Plan Parse (regex + fallback)
+                                  +---> Agent Context Init (SystemMessage + state)
+```
+
 规划阶段的核心是 Prompt 设计。Open-SWE 使用专门的 Planner Prompt 来引导 LLM 生成结构化的执行计划：
 
 ```python
@@ -337,6 +350,8 @@ async def maybe_replan(state: AgentState) -> dict | None:
 **为什么这么设计？** 重规划使用了更高的温度（`0.2` vs 初始规划的 `0.0`），这是有意的。初始规划追求确定性和可预测性，而重规划面临的是"当前方案行不通"的困境——需要一定的创造性来探索替代路径。微小的温度提升在保持输出质量的同时引入了必要的多样性。
 
 注意重规划只修改 `[CURRENT]` 和 `[TODO]` 步骤，保留已完成的步骤。这避免了"推倒重来"的浪费，让 Agent 在已有进展的基础上调整方向。
+
+**设计取舍：** 完整前置规划（Full Upfront Planning）与增量式规划（Incremental Planning）之间存在根本性的张力。完整前置规划在任务开始前就生成全部步骤，优势是提供清晰的全局方向、减少执行过程中的犹豫，但劣势是前期信息不足时容易制定出错误的计划，且修正成本高。增量式规划每隔几步就回顾并调整，优势是能根据执行中获得的新信息灵活适应，但劣势是缺乏全局视野，可能在局部最优中徘徊。Open-SWE 默认选择完整前置规划（`FULL_UPFRONT`），因为在 SWE-bench 的典型任务中，Issue 描述通常提供了足够的前期信息来制定合理计划，而重规划机制作为安全网在计划失效时提供了纠正能力。
 
 ## 规划策略的变体
 

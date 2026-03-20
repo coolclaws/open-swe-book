@@ -70,6 +70,22 @@ print(result.output)     # stdout 和 stderr 的合并输出
 2. **安全边界清晰**：命令始终在沙箱内执行，不可能意外影响宿主机。
 3. **可测试性**：可以轻松创建 mock 后端用于单元测试。
 
+### 核心流程
+
+Shell 命令从 LLM 决策到结果返回的完整执行路径：
+
+```
+LLM (生成 execute 工具调用)
+  +---> execute tool (ToolErrorMiddleware 包装)
+          +---> Sandbox Protocol (统一接口)
+                  +---> Remote Container (云端 Linux 沙箱)
+                          +---> Process (Shell 进程, 超时监控)
+                                  +---> stdout/stderr (输出捕获与合并)
+                                          +---> Result (exit_code + output → LLM)
+```
+
+**设计取舍：** Open-SWE 选择提供一个通用的 `execute` 工具而非为每种操作创建专用工具（如 `run_pytest`、`pip_install`、`make_build`），这是一个深思熟虑的决策。专用工具的优势在于参数验证更严格、LLM 调用成功率更高、可以针对特定场景优化输出格式。但劣势同样明显：工具数量膨胀会增加 LLM 的选择负担，且无法覆盖编程任务中的长尾需求。Open-SWE 采用了"精选专用工具 + 通用 execute 后备"的策略——约 15 个专用工具覆盖高频场景（文件读写、代码搜索、Git 操作），`execute` 作为逃生舱口覆盖一切其他可能。系统提示通过工具描述引导 LLM 优先使用专用工具，仅在必要时回退到 `execute`。
+
 ## 8.3 异步执行与事件循环集成
 
 Open-SWE 是一个异步应用，基于 Python 的 `asyncio` 事件循环运行。但沙箱后端的 `execute` 方法通常是同步的（因为底层 SDK 是同步的）。为了避免阻塞事件循环，Open-SWE 大量使用 `asyncio.to_thread` 将同步调用转移到线程池：

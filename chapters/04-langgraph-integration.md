@@ -67,6 +67,71 @@ class AgentState(TypedDict):
 
 ## 节点定义：图的执行单元
 
+### 核心流程
+
+下面的 ASCII 图展示了 Open-SWE 状态图中节点之间的完整控制流，包括条件边的路由逻辑：
+
+```
+                    +-------------+
+                    |   START     |
+                    +------+------+
+                           |
+                           v
+                    +------+------+
+                    |   Planner   |  生成计划，注入 SystemMessage
+                    +------+------+
+                           |
+                           | (static edge)
+                           v
+               +----+------+------+----+
+               |    |    Agent    |    |
+               |    +------+------+    |
+               |           |           |
+               |    [route_agent_output]
+               |      /          \
+               |     v            v
+               | has tool    no tool calls
+               | calls?      OR limit reached
+               |   |              |
+               |   v              v
+               | +-+----------+  ++----------+
+               | |   Tools    |  |    END     |
+               | +--+---------+  +-----------+
+               |    |
+               |    | (static edge: results)
+               +----+
+                (loop)
+```
+
+条件边的路由优先级：
+1. `iteration_count >= max_iterations` ---> END
+2. `error_count >= 5` ---> END
+3. LLM 响应包含 `tool_calls` ---> Tools 节点
+4. LLM 响应无工具调用 ---> END（任务完成）
+
+### 模块关系
+
+AgentState 中的字段与各节点的读写关系如下：
+
+```
+AgentState 字段            Planner       Agent        Tools
+─────────────────────────────────────────────────────────────
+messages                   写入(plan)    读+写        写入(results)
+task                       读取          -            -
+repo_path                  读取          -            读取(注入)
+plan / plan_steps          写入          -            -
+current_step_index         写入          -            -
+iteration_count            -             写入(+1)     -
+max_iterations             -             -            -
+error_count                -             写入(异常时)  -
+files_modified             -             -            写入(追踪)
+files_read                 -             -            写入(追踪)
+test_results               -             -            写入
+should_finish              -             -            -
+```
+
+每个节点只写入自己职责范围内的字段，读取所需的上下文字段。这种"最小写入"原则避免了节点之间的状态冲突，也使得每个节点可以独立测试——只需构造包含必要字段的 AgentState 即可。
+
 Open-SWE 的状态图包含三个核心节点：`planner`、`agent`、`tools`。每个节点是一个异步函数，接收 `AgentState` 并返回状态更新的字典。
 
 ### Planner 节点
