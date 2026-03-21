@@ -62,8 +62,6 @@ print(result.exit_code)  # 0 表示成功
 print(result.output)     # stdout 和 stderr 的合并输出
 ```
 
-### 为什么这么设计
-
 将命令执行抽象为协议方法而非直接调用 `subprocess` 或 `asyncio.create_subprocess_exec`，有几个关键原因：
 
 1. **提供商无关性**：Modal sandbox 通过 gRPC 发送命令到远程容器，LangSmith sandbox 通过其专有 API 执行，Local sandbox 则直接使用本地进程。统一的协议让上层代码无需关心这些差异。
@@ -113,8 +111,6 @@ has_unpushed_commits = await asyncio.to_thread(
 )
 ```
 
-### 为什么这么设计
-
 这种模式是 Python 异步编程中的标准实践。`asyncio.to_thread` 将阻塞操作移到后台线程，事件循环可以继续处理其他任务（如处理消息队列、响应 Slack 消息等）。如果直接在事件循环中执行耗时的 Shell 命令，整个代理的所有并发操作都会被阻塞，严重影响响应性。
 
 ## 8.4 超时处理机制
@@ -154,8 +150,6 @@ def execute(self, command: str, timeout: int = 300) -> ExecutionResult:
             output=f"Command timed out after {timeout} seconds",
         )
 ```
-
-### 为什么这么设计
 
 5 分钟的默认超时是一个经过权衡的数值。大多数开发命令（编译、测试、lint）在几秒到几分钟内完成。但某些操作（如大规模代码库的完整测试套件、依赖安装）可能需要更长时间。通过允许代理动态调整超时，系统在安全性和灵活性之间取得了平衡。同时，"每个回合必须调用工具"的要求防止了代理陷入无限思考循环而无法被外部超时机制中断。
 
@@ -210,8 +204,6 @@ result = sandbox_backend.execute(full_command)
 ```
 
 使用 `cd ... && ...` 模式而非在沙箱中设置持久的工作目录，是因为沙箱的 `execute` 通常是无状态的——每次调用启动一个新的 Shell 进程，不会继承上一次的工作目录。
-
-### 为什么这么设计
 
 无状态的命令执行模型更加可靠。如果命令之间共享 Shell 状态，一个失败的 `cd` 命令可能影响后续所有操作，导致难以调试的级联错误。通过在每条命令中显式指定完整路径，每次执行都是独立和可预测的。同时，`shlex.quote()` 的使用确保了路径中的特殊字符不会被 Shell 错误解释，这是一个重要的安全措施。
 
@@ -289,8 +281,6 @@ def _is_url_safe(url: str) -> bool:
 - 调试网络问题：`curl -v https://api.example.com`
 
 为每一种可能的操作创建专用工具是不可行的。`execute` 工具提供了"逃生舱口"（escape hatch），让代理在遇到专用工具无法覆盖的场景时仍然有能力完成任务。
-
-### 为什么这么设计
 
 Open-SWE 的设计哲学是"策展优于积累"（curation over accumulation）——大约 15 个精选的工具覆盖核心需求，而 `execute` 作为通用后备覆盖长尾场景。这种设计的精髓在于工具描述的质量——通过详细的 docstring 和系统提示引导 LLM 在有专用工具时优先使用专用工具（如用 `read_file` 而非 `cat` 命令读取文件），只在必要时才回退到 `execute`。
 

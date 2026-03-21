@@ -19,7 +19,7 @@
 
 一个关键洞察浮现出来：Agent 超过 90% 的时间花在**等待**上——等待 LLM API 返回、等待测试进程完成。在同步模式下，CPU 在这些等待期间完全空闲。而在异步模式下，事件循环可以在等待一个 I/O 操作完成的同时启动另一个操作。
 
-**为什么这么设计？** Open-SWE 选择 async-first 不是技术时尚，而是基于工作负载特征的理性选择。编码 Agent 是典型的 I/O bound 应用——计算密集型操作（如代码解析）占比极小，绝大部分时间消耗在网络和进程 I/O 上。Python 的 `asyncio` 正是为这类工作负载量身定做的并发模型。
+Open-SWE 选择 async-first 不是技术时尚，而是基于工作负载特征的理性选择。编码 Agent 是典型的 I/O bound 应用——计算密集型操作（如代码解析）占比极小，绝大部分时间消耗在网络和进程 I/O 上。Python 的 `asyncio` 正是为这类工作负载量身定做的并发模型。
 
 ## Python asyncio 基础：Open-SWE 的视角
 
@@ -69,7 +69,7 @@ def main():
 
 `asyncio.run()` 做了三件事：创建一个新的事件循环、在其中运行指定的协程直到完成、然后关闭事件循环。在 Open-SWE 的设计中，`asyncio.run()` 只出现在最外层的脚本入口——整个 `open_swe/` 包内部永远不会调用它，因为包内部的代码运行时事件循环已经在运行了。
 
-**为什么这么设计？** 这个"只在入口处创建事件循环"的原则避免了一个常见的 Python 异步陷阱——嵌套事件循环。如果在一个已经运行的事件循环内部再调用 `asyncio.run()`，Python 会抛出 `RuntimeError: This event loop is already running`。通过在架构层面杜绝这种可能性，Open-SWE 避免了一整类难以调试的错误。
+这个"只在入口处创建事件循环"的原则避免了一个常见的 Python 异步陷阱——嵌套事件循环。如果在一个已经运行的事件循环内部再调用 `asyncio.run()`，Python 会抛出 `RuntimeError: This event loop is already running`。通过在架构层面杜绝这种可能性，Open-SWE 避免了一整类难以调试的错误。
 
 ## 异步模式在代码库中的体现
 
@@ -160,7 +160,7 @@ async def shell_exec(
 
 这段代码展示了 `asyncio` 在子进程管理中的应用。`asyncio.create_subprocess_shell` 创建子进程但不阻塞事件循环——你可以在 `pytest` 运行的 60 秒等待中同时处理其他事务。`asyncio.wait_for` 为异步操作添加超时控制，这对于防止 Agent 卡死在无限循环的测试中至关重要。
 
-**为什么这么设计？** 超时控制是编码 Agent 的关键安全机制。LLM 生成的代码可能包含死循环、可能触发无限递归、可能等待永远不会到来的输入。没有超时控制的 Agent 在遇到这类问题时会永远挂起。`asyncio.wait_for` 提供了优雅的解决方案——超时后杀死子进程，返回错误信息，让 Agent 可以分析失败原因并尝试修复。
+超时控制是编码 Agent 的关键安全机制。LLM 生成的代码可能包含死循环、可能触发无限递归、可能等待永远不会到来的输入。没有超时控制的 Agent 在遇到这类问题时会永远挂起。`asyncio.wait_for` 提供了优雅的解决方案——超时后杀死子进程，返回错误信息，让 Agent 可以分析失败原因并尝试修复。
 
 ### 模式二：并发工具调用
 
@@ -296,7 +296,7 @@ async def agent_node(state: AgentState) -> dict:
         raise
 ```
 
-**为什么这么设计？** 异步代码中的异常如果不被捕获，可能会"静默丢失"——特别是在 `asyncio.gather` 或 `asyncio.create_task` 创建的任务中。Open-SWE 的策略是：可恢复的错误（如超时、API 限流）在节点内部处理并转化为 Agent 可理解的消息；不可恢复的错误（如配置错误、网络断开）则向上传播由 LangGraph 框架处理。
+异步代码中的异常如果不被捕获，可能会"静默丢失"——特别是在 `asyncio.gather` 或 `asyncio.create_task` 创建的任务中。Open-SWE 的策略是：可恢复的错误（如超时、API 限流）在节点内部处理并转化为 Agent 可理解的消息；不可恢复的错误（如配置错误、网络断开）则向上传播由 LangGraph 框架处理。
 
 ### 策略二：取消传播（Cancellation Propagation）
 
@@ -360,7 +360,7 @@ async def retry_with_backoff(
             await asyncio.sleep(delay + jitter)
 ```
 
-**为什么这么设计？** LLM API 调用是不可靠的——网络抖动、服务端限流、临时过载都可能导致单次调用失败。指数退避（exponential backoff）加随机抖动（jitter）是分布式系统中处理暂时性故障的标准模式。在异步上下文中，`asyncio.sleep` 不会阻塞事件循环——等待重试的同时，其他协程可以继续执行。
+LLM API 调用是不可靠的——网络抖动、服务端限流、临时过载都可能导致单次调用失败。指数退避（exponential backoff）加随机抖动（jitter）是分布式系统中处理暂时性故障的标准模式。在异步上下文中，`asyncio.sleep` 不会阻塞事件循环——等待重试的同时，其他协程可以继续执行。
 
 ## 异步架构的代价与权衡
 
@@ -394,7 +394,7 @@ async def parse_ast(file_content: str):
     return tree
 ```
 
-**为什么这么设计？** `asyncio.to_thread` 将同步函数放到线程池中执行，从事件循环的视角看它就是一个普通的异步操作。这是 Python 3.9+ 提供的标准桥接方案，比手动管理 `concurrent.futures.ThreadPoolExecutor` 更简洁。Open-SWE 将这个模式封装在 `run_sync_in_thread` 中，统一了整个代码库中同步-异步桥接的方式。
+`asyncio.to_thread` 将同步函数放到线程池中执行，从事件循环的视角看它就是一个普通的异步操作。这是 Python 3.9+ 提供的标准桥接方案，比手动管理 `concurrent.futures.ThreadPoolExecutor` 更简洁。Open-SWE 将这个模式封装在 `run_sync_in_thread` 中，统一了整个代码库中同步-异步桥接的方式。
 
 **设计取舍：** Open-SWE 选择 async-first 而非 sync-first 的架构，是一个影响深远的决策。sync-first 方案的优势在于代码更简单直观、调试更容易、对开发者的异步编程经验无要求，并且可以在后期通过线程池或 `concurrent.futures` 逐步引入并发。然而，在一个已经以同步方式构建的代码库中"渐进式"引入异步是极其痛苦的——`async` 的传染性意味着一旦底层函数变为异步，所有调用者都必须跟着改变。Open-SWE 从项目初期就选择 async-first，避免了这种"异步改造"的痛苦。代价是所有贡献者都必须熟悉 `async/await`、`asyncio.gather`、取消传播等概念，入门门槛更高。但考虑到编码 Agent 超过 90% 的时间花在 I/O 等待上，async-first 带来的并发能力不是锦上添花，而是性能的刚需。
 

@@ -26,7 +26,7 @@ open-swe/
 └── README.md              # 项目说明
 ```
 
-**为什么这么设计？** 这个结构遵循了 Python 社区的标准实践——`src` layout 的变体（直接以包名为顶层目录），同时将测试、配置、脚本明确分离。这种分离不是形式主义，而是为了实现一个关键目标：任何开发者（或 AI Agent）打开这个仓库时，都能在 10 秒内定位到自己需要的代码。Agent 逻辑在 `agent/`，工具在 `tools/`，Prompt 在 `prompts/`——命名即文档。
+这个结构遵循了 Python 社区的标准实践——`src` layout 的变体（直接以包名为顶层目录），同时将测试、配置、脚本明确分离。这种分离不是形式主义，而是为了实现一个关键目标：任何开发者（或 AI Agent）打开这个仓库时，都能在 10 秒内定位到自己需要的代码。Agent 逻辑在 `agent/`，工具在 `tools/`，Prompt 在 `prompts/`——命名即文档。
 
 ## 核心源代码包：open_swe/
 
@@ -70,7 +70,7 @@ class AgentState(TypedDict):
     error_count: int
 ```
 
-**为什么这么设计？** `AgentState` 使用 `TypedDict` 而非 Pydantic Model 或普通 `dict`，是 LangGraph 的约定。`TypedDict` 提供了类型提示的好处（IDE 补全、静态检查），同时避免了 Pydantic 的序列化开销。`Annotated[list[BaseMessage], add_messages]` 这个标注告诉 LangGraph 如何合并来自不同节点的消息——不是覆盖，而是追加。这是一个精妙的设计，使得对话历史可以在节点之间自然累积。
+`AgentState` 使用 `TypedDict` 而非 Pydantic Model 或普通 `dict`，是 LangGraph 的约定。`TypedDict` 提供了类型提示的好处（IDE 补全、静态检查），同时避免了 Pydantic 的序列化开销。`Annotated[list[BaseMessage], add_messages]` 这个标注告诉 LangGraph 如何合并来自不同节点的消息——不是覆盖，而是追加。这是一个精妙的设计，使得对话历史可以在节点之间自然累积。
 
 ### tools/ —— 工具实现
 
@@ -112,7 +112,7 @@ async def file_read(file_path: str, repo_path: str) -> str:
     return content
 ```
 
-**为什么这么设计？** 每个工具都使用 `@tool` 装饰器，这是 LangChain 提供的标准化工具定义方式。装饰器会自动从函数签名和 docstring 中提取 JSON Schema，供 LLM 在 Function Calling 时使用。工具函数都是 `async` 的——即使是简单的文件读取也用了 `aiofiles`，这保证了整个调用链不会因为一个同步操作而阻塞事件循环。
+每个工具都使用 `@tool` 装饰器，这是 LangChain 提供的标准化工具定义方式。装饰器会自动从函数签名和 docstring 中提取 JSON Schema，供 LLM 在 Function Calling 时使用。工具函数都是 `async` 的——即使是简单的文件读取也用了 `aiofiles`，这保证了整个调用链不会因为一个同步操作而阻塞事件循环。
 
 ### graph/ —— 状态图构建
 
@@ -181,7 +181,7 @@ Repository: {repo_path}
 """
 ```
 
-**为什么这么设计？** Prompt 单独成模块而非内联在代码中，有三个重要原因。第一，Prompt 的迭代频率远高于代码逻辑——可能每天都在调整措辞，而节点逻辑几周才改一次。分离后可以独立版本管理。第二，Prompt 是可以被 A/B 测试的——通过配置文件切换不同的 Prompt 版本，在 SWE-bench 上对比效果。第三，Prompt 模板支持变量插值（如 `{task}`），使得同一个模板可以适配不同的任务上下文。
+Prompt 单独成模块而非内联在代码中，有三个重要原因。第一，Prompt 的迭代频率远高于代码逻辑——可能每天都在调整措辞，而节点逻辑几周才改一次。分离后可以独立版本管理。第二，Prompt 是可以被 A/B 测试的——通过配置文件切换不同的 Prompt 版本，在 SWE-bench 上对比效果。第三，Prompt 模板支持变量插值（如 `{task}`），使得同一个模板可以适配不同的任务上下文。
 
 ### evaluation/ —— 评估框架
 
@@ -262,7 +262,7 @@ def get_file_language(file_path: str) -> str:
     return ext_map.get(ext, "unknown")
 ```
 
-**为什么这么设计？** `utils/` 模块遵循"不要重复自己"（DRY）原则，将多个模块共用的功能提取到统一的位置。注意 `resolve_path` 函数中的路径穿越检查——当 Agent（受 LLM 驱动）构造文件路径时，可能会被恶意 Prompt 注入攻击引导到仓库外部的敏感文件。这个防御性检查体现了"不信任 LLM 输出"的安全原则。
+`utils/` 模块遵循"不要重复自己"（DRY）原则，将多个模块共用的功能提取到统一的位置。注意 `resolve_path` 函数中的路径穿越检查——当 Agent（受 LLM 驱动）构造文件路径时，可能会被恶意 Prompt 注入攻击引导到仓库外部的敏感文件。这个防御性检查体现了"不信任 LLM 输出"的安全原则。
 
 ## 入口点与脚本
 
@@ -330,7 +330,7 @@ dev = ["pytest", "pytest-asyncio", "ruff", "mypy"]
 asyncio_mode = "auto"
 ```
 
-**为什么这么设计？** `pyproject.toml` 是 Python 现代项目的标准配置文件（PEP 621），取代了传统的 `setup.py` + `requirements.txt` 组合。注意依赖声明中的版本约束策略：核心依赖（`langgraph`、`langchain-core`）使用最小版本约束（`>=`），因为它们的 API 在快速迭代中可能不向后兼容。评估依赖（`datasets`、`docker`）作为可选依赖，避免在基本使用场景中引入不必要的重型包。
+`pyproject.toml` 是 Python 现代项目的标准配置文件（PEP 621），取代了传统的 `setup.py` + `requirements.txt` 组合。注意依赖声明中的版本约束策略：核心依赖（`langgraph`、`langchain-core`）使用最小版本约束（`>=`），因为它们的 API 在快速迭代中可能不向后兼容。评估依赖（`datasets`、`docker`）作为可选依赖，避免在基本使用场景中引入不必要的重型包。
 
 `asyncio_mode = "auto"` 这个 pytest 配置值得特别说明——它让 pytest-asyncio 自动检测 `async def test_*` 函数并在事件循环中运行，无需在每个测试函数上手动添加 `@pytest.mark.asyncio` 装饰器。
 
@@ -348,7 +348,7 @@ prompts/ ← agent/ → graph/
 
 依赖流向遵循一个重要原则：**依赖指向稳定的方向**。`utils/` 是最稳定的——它几乎不依赖项目内的其他模块。`tools/` 依赖 `utils/` 但不依赖 `agent/`。`agent/` 依赖 `tools/` 和 `prompts/`。`graph/` 依赖 `agent/` 的节点定义。
 
-**为什么这么设计？** 这种依赖结构确保了修改的局部性。当你修改一个 Prompt 模板时，只有 `agent/` 受影响。当你添加一个新工具时，只需要在 `tools/` 和 `registry.py` 中操作，不需要修改图的定义或 Agent 的核心逻辑。这种关注点分离（Separation of Concerns）是大型软件项目可维护性的基石。
+这种依赖结构确保了修改的局部性。当你修改一个 Prompt 模板时，只有 `agent/` 受影响。当你添加一个新工具时，只需要在 `tools/` 和 `registry.py` 中操作，不需要修改图的定义或 Agent 的核心逻辑。这种关注点分离（Separation of Concerns）是大型软件项目可维护性的基石。
 
 ### 模块关系
 

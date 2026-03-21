@@ -77,8 +77,6 @@ Git 集成的三层架构各司其职，上层依赖下层：
 
 底层封装提供参数验证与错误标准化，高层工具实现原子化操作，安全网中间件确保最终一致性——三层协作实现了"确定性兜底，LLM 主导"的设计哲学。
 
-### 为什么这么设计
-
 将 Git 命令封装为 Python 函数而非让 LLM 直接通过 `execute` 工具运行 `git` 命令，有几个关键优势：
 
 1. **参数验证**：函数可以在调用 `git` 之前验证参数的有效性。
@@ -188,8 +186,6 @@ def git_checkout_branch(sandbox_backend, repo_dir: str, branch: str) -> None:
             raise RuntimeError(f"Failed to checkout branch {branch}")
 ```
 
-### 为什么这么设计
-
 `open-swe/{thread_id}` 命名模式有几个优势：
 
 1. **唯一性**：`thread_id` 是全局唯一的，确保不同任务的分支不会冲突。
@@ -275,8 +271,6 @@ pr_url = await create_github_pr(
 
 return {"success": True, "pr_url": pr_url}
 ```
-
-### 为什么这么设计
 
 将整个 Git 工作流封装为单一工具而非让 LLM 依次调用 `git add`、`git commit`、`git push`，有深刻的设计原因：
 
@@ -366,8 +360,6 @@ async def open_pr_if_needed(state, runtime):
                             target_branch, github_token)
     await create_github_pr(...)
 ```
-
-### 为什么这么设计
 
 "安全网"（safety net）模式反映了自动化代理设计中的一个核心原则：**不依赖 LLM 的完美行为**。LLM 可能因为各种原因忘记调用 `commit_and_open_pr`——上下文窗口溢出、推理中断、递归限制达到等。中间件作为确定性的后处理步骤，确保代理的工作成果不会丢失。
 

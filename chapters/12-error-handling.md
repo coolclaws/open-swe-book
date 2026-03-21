@@ -89,8 +89,6 @@ class ToolErrorMiddleware(AgentMiddleware):
 
 **设计取舍：** 将工具异常"吞掉"并转化为 ToolMessage 看似违反了"不要吞异常"的编程最佳实践，但在 Agent 系统中这是正确的选择。传统系统中异常向上传播是因为没有能够理解并处理错误的"智能调用者"；而 Agent 系统中 LLM 正是这样的智能调用者——它能阅读错误消息、推断根因、选择替代方案。代价是调试变得更困难（异常不再直接暴露给系统开发者），因此 `logger.exception()` 的配合使用至关重要，确保完整堆栈追踪仍然记录在日志中。
 
-### 为什么这么设计
-
 这个设计决策反映了代理系统与传统系统的根本差异。在传统系统中，错误通常意味着需要人类干预——查看日志、修复代码、重新部署。但在代理系统中，LLM 具有推理能力，它可以：
 
 1. **理解错误原因**：阅读错误消息并推断出根本原因。
@@ -167,8 +165,6 @@ def _extract_tool_name(request: ToolCallRequest | None) -> str | None:
 
 这段代码依次尝试 `request.tool_call`、`request.tool_name` 和 `request.name` 三个属性路径，每个路径都处理了值可能是 `str`、`dict` 或对象的情况。
 
-### 为什么这么设计
-
 这种"多路径探测"的模式在框架代码中特别有价值。LangGraph 和 LangChain 框架在快速迭代中，内部数据结构可能在不同版本间有细微变化。通过穷举可能的属性路径而非硬编码单一路径，代码获得了对框架版本变化的弹性。即使 `ToolCallRequest` 的结构在未来版本中改变，只要新属性名在已知路径列表中，代码仍然能正常工作。
 
 ## 12.4 沙箱连接中断与自动重建
@@ -241,8 +237,6 @@ async def _recreate_sandbox(
 
     return sandbox_backend, repo_dir
 ```
-
-### 为什么这么设计
 
 沙箱重建机制体现了"优雅降级"（graceful degradation）的设计原则。当检测到沙箱不可达时，系统不是直接报错终止，而是尝试创建新的沙箱并恢复工作环境。虽然代理之前在旧沙箱中安装的依赖和做的中间修改会丢失（新沙箱是全新的环境），但至少代理可以继续工作，而不是完全卡住。
 
@@ -338,8 +332,6 @@ async def create_github_pr(
         raise
 ```
 
-### 为什么这么设计
-
 PR 冲突是代理工作流中的常见场景——代理可能在之前的尝试中已经创建了 PR，再次调用时不应该报错，而应该找到并返回已有的 PR。这种"先尝试，遇到冲突则回退到查找"的模式比"先检查再创建"更加健壮，因为后者存在检查与创建之间的竞争条件（Time of Check to Time of Use, TOCTOU）。
 
 ## 12.7 中间件链的错误传播
@@ -386,8 +378,6 @@ async def check_message_queue_before_model(state, runtime):
         logger.exception("Error checking message queue")
         return None  # 静默失败，不中断代理运行
 ```
-
-### 为什么这么设计
 
 并非所有错误都需要同等对待。消息队列检查失败意味着代理可能错过一条中间反馈消息，但代理仍然可以基于原始任务描述继续工作。如果将这个错误传播出去导致代理崩溃，损失远大于错过一条消息。这种"按错误严重程度分级处理"的策略是弹性系统设计的关键原则。
 
@@ -503,8 +493,6 @@ Open-SWE 最深层的错误处理哲学是"让代理从错误中学习"。当工
 ```
 
 这个流程之所以可能，正是因为 `ToolErrorMiddleware` 将 `FileNotFoundError` 转化为了 LLM 可读的错误消息，而非让代理直接崩溃。错误消息中的 `error_type: FileNotFoundError` 和 `error: tests/test_auth.py` 给了 LLM 足够的信息来推断正确的下一步操作。
-
-### 为什么这么设计
 
 这种设计的核心洞察是：**LLM 的强项不在于第一次就做对，而在于根据反馈快速调整**。一个经过良好训练的 LLM 在看到 `FileNotFoundError` 后会立即想到使用 `ls` 来确认正确的文件名，看到 `TimeoutError` 后会考虑增加超时参数，看到 `SyntaxError` 后会检查自己生成的代码有无语法错误。
 

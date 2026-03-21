@@ -14,7 +14,7 @@ LangGraph 的核心抽象是 `StateGraph`——一个有向图，其中：
 
 这种模型与传统的 Agent 循环（`while True: action = llm(state); state = execute(action)`）相比，提供了更精细的控制力和更好的可观测性。
 
-**为什么这么设计？** Open-SWE 选择 LangGraph 而非自建调度器，是一个经过深思熟虑的技术决策。自建调度器意味着需要自己实现状态管理、条件路由、检查点持久化、可观测性集成等基础设施——这些都是 LangGraph 开箱即用的能力。更重要的是，LangGraph 与 LangSmith（可观测性平台）的深度集成，使得 Agent 的每一步决策都可以被追踪、可视化和分析，这对于调试一个行为不确定的 AI Agent 至关重要。
+Open-SWE 选择 LangGraph 而非自建调度器，是一个经过深思熟虑的技术决策。自建调度器意味着需要自己实现状态管理、条件路由、检查点持久化、可观测性集成等基础设施——这些都是 LangGraph 开箱即用的能力。更重要的是，LangGraph 与 LangSmith（可观测性平台）的深度集成，使得 Agent 的每一步决策都可以被追踪、可视化和分析，这对于调试一个行为不确定的 AI Agent 至关重要。
 
 ## AgentState：状态的全局视图
 
@@ -57,7 +57,7 @@ class AgentState(TypedDict):
     should_finish: bool          # 是否应该结束
 ```
 
-**为什么这么设计？** 状态的设计体现了几个重要的架构决策：
+状态的设计体现了几个重要的架构决策：
 
 **消息归约器（Reducer）的使用。** `Annotated[list[BaseMessage], add_messages]` 中的 `add_messages` 是一个归约函数。当一个节点返回 `{"messages": [new_msg]}` 时，LangGraph 不会用新值覆盖旧值，而是调用 `add_messages` 将新消息追加到现有列表中。这意味着每个节点只需要关心自己产生的新消息，无需维护完整的对话历史——框架自动处理合并。
 
@@ -170,7 +170,7 @@ async def planner_node(state: AgentState) -> dict:
     }
 ```
 
-**为什么这么设计？** Planner 节点使用独立的 Prompt 和独立的 LLM 调用，而不是将规划混入 Agent 的主循环。这种分离有三个好处。第一，规划阶段可以使用不同的模型或温度参数——例如用 `temperature=0.0` 确保计划的确定性。第二，规划的 Prompt 可以独立优化，不受 Agent 主循环 Prompt 的干扰。第三，计划作为 `SystemMessage` 注入到后续对话中，为 Agent 提供了持久的上下文指引，不会随着对话的增长而被"遗忘"。
+Planner 节点使用独立的 Prompt 和独立的 LLM 调用，而不是将规划混入 Agent 的主循环。这种分离有三个好处。第一，规划阶段可以使用不同的模型或温度参数——例如用 `temperature=0.0` 确保计划的确定性。第二，规划的 Prompt 可以独立优化，不受 Agent 主循环 Prompt 的干扰。第三，计划作为 `SystemMessage` 注入到后续对话中，为 Agent 提供了持久的上下文指引，不会随着对话的增长而被"遗忘"。
 
 ### Agent 节点
 
@@ -201,7 +201,7 @@ async def agent_node(state: AgentState) -> dict:
 
 Agent 节点是最简洁的——它只做一件事：把当前对话历史发给绑定了工具的 LLM，让 LLM 决定下一步。所有的复杂性都编码在了消息历史（包含了任务描述、计划、之前的工具调用及结果）和工具定义中。
 
-**为什么这么设计？** 这种"瘦节点"设计是 LangGraph 的惯用模式。节点本身不包含复杂的条件逻辑——条件逻辑由边（Edge）来处理。这使得每个节点的职责单一、易于测试，也使得图的控制流更加显式和可追踪。
+这种"瘦节点"设计是 LangGraph 的惯用模式。节点本身不包含复杂的条件逻辑——条件逻辑由边（Edge）来处理。这使得每个节点的职责单一、易于测试，也使得图的控制流更加显式和可追踪。
 
 ### Tool 节点
 
@@ -270,7 +270,7 @@ async def tool_node(state: AgentState) -> dict:
     }
 ```
 
-**为什么这么设计？** Tool 节点有几个值得注意的设计选择。第一，`repo_path` 的自动注入——Agent（LLM）不需要在每次工具调用中重复指定仓库路径，这减少了 Token 消耗和出错概率。第二，错误被封装为 `ToolMessage` 而非抛出异常——这让 Agent 有机会从错误中恢复（例如文件路径拼错了，可以搜索正确路径后重试）。第三，文件操作的追踪是自动的——节点在转发工具结果的同时，静默更新了状态中的文件追踪列表。
+Tool 节点有几个值得注意的设计选择。第一，`repo_path` 的自动注入——Agent（LLM）不需要在每次工具调用中重复指定仓库路径，这减少了 Token 消耗和出错概率。第二，错误被封装为 `ToolMessage` 而非抛出异常——这让 Agent 有机会从错误中恢复（例如文件路径拼错了，可以搜索正确路径后重试）。第三，文件操作的追踪是自动的——节点在转发工具结果的同时，静默更新了状态中的文件追踪列表。
 
 ## 边的路由：控制流的核心
 
@@ -340,7 +340,7 @@ def build_agent_graph(checkpointer=None):
     return graph.compile(checkpointer=checkpointer)
 ```
 
-**为什么这么设计？** 路由逻辑被抽取为独立函数（`route_agent_output`）而非内联在图定义中，是为了可测试性。你可以单独对路由函数编写单元测试——构造不同的 `AgentState`，验证路由结果是否符合预期。这比在集成测试中间接验证路由逻辑要高效得多。
+路由逻辑被抽取为独立函数（`route_agent_output`）而非内联在图定义中，是为了可测试性。你可以单独对路由函数编写单元测试——构造不同的 `AgentState`，验证路由结果是否符合预期。这比在集成测试中间接验证路由逻辑要高效得多。
 
 路由函数中的优先级顺序也值得注意：迭代上限检查 > 错误限制检查 > 工具调用检查 > 默认结束。这确保了即使 LLM"认为"自己还需要继续工作，系统层面的安全约束也能强制终止执行。这是人类控制（human oversight）在 Agent 架构中的具体体现。
 
@@ -381,7 +381,7 @@ async def resume_from_checkpoint(graph, thread_id: str):
         raise ValueError(f"No checkpoint found for thread {thread_id}")
 ```
 
-**为什么这么设计？** 在 SWE-bench 评估中，一个 Agent 运行可能持续数分钟，涉及数十次 LLM 调用。如果在第 25 次迭代时因为 API 限流而中断，没有检查点意味着需要从第 1 次迭代重新开始——浪费时间和 API Token。检查点机制使得从中断点恢复成为可能。
+在 SWE-bench 评估中，一个 Agent 运行可能持续数分钟，涉及数十次 LLM 调用。如果在第 25 次迭代时因为 API 限流而中断，没有检查点意味着需要从第 1 次迭代重新开始——浪费时间和 API Token。检查点机制使得从中断点恢复成为可能。
 
 更重要的是，检查点为**可观测性和调试**提供了基础。通过回溯到任意检查点，开发者可以精确地观察 Agent 在某个时刻的完整状态——它看到了什么消息、执行了什么计划、修改了哪些文件。这对于理解"Agent 为什么做了一个错误的决策"至关重要。
 
@@ -466,7 +466,7 @@ def build_extended_graph():
     return graph.compile()
 ```
 
-**为什么这么设计？** 这种扩展方式不需要修改现有节点的代码——只需要添加新节点和新边。现有的 `agent_node`、`tool_node` 完全不感知 `reviewer` 和 `test_runner` 的存在。这种低耦合的特性是 LangGraph 图模型相比手写调度逻辑的核心优势。
+这种扩展方式不需要修改现有节点的代码——只需要添加新节点和新边。现有的 `agent_node`、`tool_node` 完全不感知 `reviewer` 和 `test_runner` 的存在。这种低耦合的特性是 LangGraph 图模型相比手写调度逻辑的核心优势。
 
 ## 图的可视化与调试
 
