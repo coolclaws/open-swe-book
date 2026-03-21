@@ -63,37 +63,50 @@ return create_deep_agent(
 
 ### 核心流程
 
-文件操作的请求在 Agent 与沙箱之间的流转过程如下：
+文件操作的请求在 Agent 与沙箱之间的完整流转过程，包括路径解析的多级回退机制：
 
 ```
 Agent Request (read/write/edit/ls/glob)
-  +---> Sandbox Backend (SandboxBackendProtocol)
-          +---> File System (沙箱内隔离的文件系统)
-                  +---> Result Return (内容 / 确认 / 错误)
-                          +---> LLM (解读结果，决定下一步)
-```
-
-### 模块关系
-
-Deep Agents 文件工具、沙箱后端与文件系统之间的层次关系：
-
-```
-+---------------------------------------------+
-| Deep Agents 内置工具层                       |
-|   read_file / write_file / edit_file / ls / glob |
-+---------------------------------------------+
-          |  调用
-          v
-+---------------------------------------------+
-| Sandbox Backend (协议层)                     |
-|   LangSmith / Modal / Daytona / Runloop / Local |
-+---------------------------------------------+
-          |  隔离执行
-          v
-+---------------------------------------------+
-| 沙箱内文件系统                               |
-|   /home/user/repo/...  (提供商决定布局)      |
-+---------------------------------------------+
+        |
+        v
++----------------------------------+
+| Deep Agents 内置工具层            |
+| read_file(path) / write_file()   |
+| edit_file() / ls() / glob()      |
++----------------------------------+
+        |  路径解析
+        v
++----------------------------------+
+| aresolve_sandbox_work_dir()      |  <-- 多级回退
+| (agent/utils/sandbox_paths.py)   |
+| 优先级：                          |
+|  1. sandbox.get_work_dir()       |
+|  2. shell `pwd` 命令             |
+|  3. sandbox.get_user_home_dir()  |
+|  4. shell `$HOME` 变量           |
++----------------------------------+
+        |  解析出绝对路径
+        v
++----------------------------------+
+| Sandbox Backend (协议层)          |
+| LangSmith / Modal / Daytona /    |
+| Runloop / Local                  |
++----------------------------------+
+        |  隔离执行
+        v
++----------------------------------+
+| 沙箱内文件系统                    |
+| /home/user/repo/<owner>/<name>/  |
+| +---------+---------+---------+  |
+| | src/    | tests/  | .git/   |  |
+| +---------+---------+---------+  |
++----------------------------------+
+        |  Result (内容 / 确认 / 错误)
+        v
+ToolErrorMiddleware 捕获异常
+        |
+        v
+LLM (解读结果，决定下一步)
 ```
 
 ## 7.2 文件读取工具（read_file）
@@ -129,6 +142,10 @@ def read_file(file_path: str) -> dict:
 
 - **`write_file`**：整体写入，适用于创建新文件或完全重写已有文件。
 - **`edit_file`**：局部编辑，适用于对已有文件的特定部分进行修改。
+
+**设计取舍：为什么在 Deep Agents 框架层提供文件工具，而非让 Agent 通过 `execute` 调用系统命令（如 `cat`、`echo`、`sed`）？**
+
+让 Agent 通过 `execute` 调用 `cat`/`echo`/`sed` 来读写文件是完全可行的，且无需框架额外支持。但框架内置的文件工具有三个不可替代的优势：第一，接口一致性——`read_file(path)` 比 `execute(f"cat {path}")` 语义更清晰，LLM 更不容易犯错（如忘记引号导致路径含空格时失败）；第二，编码处理——框架工具自动处理文件编码（UTF-8、Latin-1 等），`cat` 命令可能在遇到二进制文件时输出乱码；第三，错误消息更友好——框架工具在文件不存在时返回结构化的错误消息，而不是 shell 的原始错误输出。代价是增加了框架层的复杂度，但这是"API 设计"换"使用简单性"的值得取舍。
 
 ```python
 # deepagents/tools/filesystem.py（概念性示意）
@@ -211,27 +228,64 @@ def glob(pattern: str) -> dict:
 文件操作中最关键的安全问题是路径解析。Open-SWE 的所有文件操作都在沙箱环境中执行，路径解析由 `sandbox_paths.py` 模块处理：
 
 ```python
-# agent/utils/sandbox_paths.py（核心逻辑）
-async def aresolve_repo_dir(sandbox_backend, repo_name: str) -> str:
-    """Resolve the repository directory path within the sandbox.
-
-    Joins the sandbox work directory with the repository name
-    using POSIX path operations.
-    """
-    work_dir = await aresolve_sandbox_work_dir(sandbox_backend)
+# 文件: agent/utils/sandbox_paths.py L16-26
+def resolve_repo_dir(sandbox_backend: SandboxBackendProtocol, repo_name: str) -> str:
+    """Resolve the repository directory for a sandbox backend."""
+    if not repo_name:
+        raise ValueError("repo_name must be a non-empty string")
+    work_dir = resolve_sandbox_work_dir(sandbox_backend)
     return posixpath.join(work_dir, repo_name)
+
+async def aresolve_repo_dir(sandbox_backend: SandboxBackendProtocol, repo_name: str) -> str:
+    """Async wrapper around resolve_repo_dir for use in event-loop code."""
+    return await asyncio.to_thread(resolve_repo_dir, sandbox_backend, repo_name)
 ```
 
-`resolve_sandbox_work_dir` 函数的发现策略尤其值得关注。它按照优先级依次尝试多种方式来确定可写的工作目录：
+`resolve_sandbox_work_dir` 的工作目录发现策略使用了带缓存的多级回退：
 
-1. 调用沙箱后端的 `get_work_dir` 方法
-2. 通过 Shell 执行 `pwd` 命令
-3. 调用 `get_user_home_dir` 或 `get_user_root_dir` 方法
-4. 通过 Shell 读取 `$HOME` 环境变量
+```python
+# 文件: agent/utils/sandbox_paths.py L30-55
+def resolve_sandbox_work_dir(sandbox_backend: SandboxBackendProtocol) -> str:
+    """Resolve a writable base directory for repository operations."""
+    # 先检查缓存（避免每次操作都重新探测）
+    cached = getattr(sandbox_backend, _WORK_DIR_CACHE_ATTR, None)
+    if isinstance(cached, str) and cached:
+        return cached
 
-每个候选路径都会经过验证——检查目录是否存在以及是否具有写入权限。这种多重回退（fallback）策略确保了在不同沙箱提供商（Modal、Daytona、Runloop、LangSmith、Local）环境下都能正确工作。
+    checked_candidates = []
+    for candidate in _iter_work_dir_candidates(sandbox_backend):
+        checked_candidates.append(candidate)
+        # 验证：目录存在且可写
+        if _is_writable_directory(sandbox_backend, candidate):
+            _cache_work_dir(sandbox_backend, candidate)  # 写入缓存
+            return candidate
 
-不同的沙箱提供商有不同的文件系统布局和权限模型。Modal 可能将工作目录设在 `/root`，而 LangSmith sandbox 可能使用 `/home/user`。通过优先级回退机制，代码无需为每种后端硬编码路径，实现了真正的提供商无关性。同时，结果缓存在沙箱后端对象上，避免了每次文件操作都重新执行路径发现。
+    raise RuntimeError(
+        f"Failed to resolve a writable sandbox work directory. "
+        f"Candidates checked: {', '.join(checked_candidates)}"
+    )
+
+def _is_writable_directory(sandbox_backend, directory: str) -> bool:
+    safe_directory = shlex.quote(directory)
+    result = sandbox_backend.execute(
+        f"test -d {safe_directory} && test -w {safe_directory}"
+    )
+    return result.exit_code == 0
+```
+
+候选路径的遍历顺序（`_iter_work_dir_candidates`）：
+1. `sandbox.get_work_dir()` 方法（提供商明确声明的工作目录）
+2. Shell `pwd` 命令（当前进程的工作目录）
+3. `sandbox.get_user_home_dir()` / `sandbox.get_user_root_dir()`（用户主目录）
+4. Shell `printf '%s' "$HOME"` 命令（环境变量中的家目录）
+
+每个候选路径都经过 `test -d && test -w` 双重验证。这种多重回退（fallback）策略确保了在不同沙箱提供商（Modal、Daytona、Runloop、LangSmith、Local）环境下都能正确工作。
+
+不同的沙箱提供商有不同的文件系统布局和权限模型。Modal 可能将工作目录设在 `/root`，而 LangSmith sandbox 可能使用 `/home/user`。通过优先级回退机制，代码无需为每种后端硬编码路径，实现了真正的提供商无关性。同时，结果缓存在沙箱后端对象上（通过 `setattr`），避免了每次文件操作都重新执行路径发现。
+
+**设计取舍：为什么用 `setattr` 缓存而非全局字典？**
+
+将缓存存储在 `sandbox_backend` 对象本身（`setattr(sandbox_backend, _WORK_DIR_CACHE_ATTR, work_dir)`）而非全局字典，有两个好处：第一，缓存的生命周期与沙箱实例绑定——当沙箱对象被垃圾回收时缓存自动清除，不会产生内存泄漏；第二，无需管理 sandbox_id 到缓存值的映射，代码更简洁。代价是依赖 Python 的动态属性系统，如果 sandbox_backend 是 `__slots__` 类可能会失败（故意用 try/except 忽略此情况，见 `_cache_work_dir` 函数）。
 
 ## 7.6 凭证文件的安全处理
 
@@ -332,6 +386,69 @@ def create_sandbox(sandbox_id: str | None = None):
 
 沙箱隔离不仅是安全需求，也是并行执行的基础。Open-SWE 支持多个任务并行运行而无需排队等待，每个任务在独立的沙箱中操作独立的文件系统，彼此互不干扰。如果没有沙箱隔离，两个并行的代理可能同时修改同一个文件，导致数据竞争和不可预测的结果。
 
+## 7.10 文件操作与 Git 工作流的集成
+
+文件系统操作不是孤立存在的，它与 Git 工作流深度集成。Agent 修改文件后，必须通过 Git 提交并推送才能产生可合并的 Pull Request：
+
+```
+文件修改操作流程（完整链路）
+
+edit_file("src/auth.py", old, new)
+    |
+    v  文件写入沙箱
++-------------------+
+| 沙箱文件系统       |
+| src/auth.py 已更新 |
++-------------------+
+    |
+    v  中间件检查（after_agent）
++-------------------+
+| git status        |  <-- git_has_uncommitted_changes()
+| → 发现未提交变更  |  <-- 文件: agent/utils/github.py L38-41
++-------------------+
+    |
+    v  commit_and_open_pr 工具调用
++-------------------+
+| git add -A        |
+| git commit -m ... |
+| git push origin   |
+| → 创建 GitHub PR  |
++-------------------+
+    |
+    v  通知用户
++-------------------+
+| github_comment()  |
+| / linear_comment()|
+| / slack_thread_reply() |
++-------------------+
+```
+
+安全网机制（`open_pr_if_needed` 中间件）确保即使 Agent 忘记调用 `commit_and_open_pr`，所有文件变更也不会丢失：
+
+```python
+# 文件: agent/middleware/open_pr.py（概念化）
+# @after_agent 装饰，在整个 Agent 运行结束后触发
+async def open_pr_if_needed(state, config):
+    sandbox = get_sandbox(config)
+    repo_dir = get_repo_dir(config)
+    
+    # 检查是否有未提交的文件变更
+    has_changes = await asyncio.to_thread(
+        git_has_uncommitted_changes, sandbox, repo_dir
+    )
+    has_unpushed = await asyncio.to_thread(
+        git_has_unpushed_commits, sandbox, repo_dir
+    )
+    
+    if has_changes or has_unpushed:
+        # 自动提交并创建 PR
+        ...
+```
+
+**设计取舍：为什么不在每次 `write_file` 后立即 git commit？**
+
+立即提交的优势是变更粒度细，每个文件修改都有独立提交记录。但劣势明显：Agent 通常需要同时修改多个相关文件（比如实现和对应的测试），中间状态的提交可能是语法错误或逻辑不完整的代码，会污染 Git 历史。延迟提交（所有修改完成后一次性 commit）产生的是语义完整的提交，PR 审查者看到的是一个连贯的变更集。这与人类开发者的工作模式完全一致。
+
 ## 本章小结
 
-本章深入分析了 Open-SWE 文件系统操作工具的完整体系。我们看到 Open-SWE 通过复用 Deep Agents 框架的内置工具（`read_file`、`write_file`、`edit_file`、`ls`、`glob`）获得了稳健的文件操作基础，同时通过沙箱后端协议实现了提供商无关的文件系统访问。路径解析采用多重回退策略以适应不同沙箱环境，凭证文件通过 API 而非 Shell 命令写入以避免泄露，错误处理中间件确保文件操作失败不会中断代理运行。这些设计决策共同构成了一个安全、可靠、可扩展的文件系统操作层——它是整个自动化编程流程的基石。
+本章深入分析了 Open-SWE 文件系统操作工具的完整体系。我们看到 Open-SWE 通过复用 Deep Agents 框架的内置工具（`read_file`、`write_file`、`edit_file`、`ls`、`glob`）获得了稳健的文件操作基础，同时通过沙箱后端协议实现了提供商无关的文件系统访问。路径解析采用带缓存的多重回退策略（`agent/utils/sandbox_paths.py`），通过 `test -d && test -w` 验证每个候选路径，适应不同沙箱环境。凭证文件通过 `sandbox_backend.write_file()` API 而非 Shell 命令写入以避免 token 泄露（`agent/utils/github.py` 中的 `_CRED_FILE_PATH` 处理）。错误处理中间件（`ToolErrorMiddleware`）确保文件操作失败不会中断代理运行。文件修改通过 Git 工作流提交，`open_pr_if_needed` 安全网中间件防止变更丢失。这些设计决策共同构成了一个安全、可靠、可扩展的文件系统操作层——它是整个自动化编程流程的基石。

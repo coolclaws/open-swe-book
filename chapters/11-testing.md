@@ -31,21 +31,40 @@ execute("cd /repo && cargo test auth")
 
 ### 核心流程
 
-Open-SWE 的测试驱动工作流形成一个自修复反馈循环：
+Open-SWE 的测试驱动工作流形成一个自修复反馈循环，每次迭代都由实际的 LLM 推理驱动：
 
 ```
-+-----------+      +-----------+      +--------------+      +--------+
-| Edit Code | ---> | Run Tests | ---> | Parse Output | ---> | Pass?  |
-| 修改代码  |      | 执行测试  |      | 解析结果     |      | 通过？ |
-+-----------+      +-----------+      +--------------+      +--------+
-     ^                                                       |      |
-     |                                                      No     Yes
-     |                                                       |      |
-     |              +---------+      +-------+               |      v
-     +--------------| Fix     |<-----| Analyze|<-------------+  +--------+
-                    | 修复    |      | 分析   |                 | Submit |
-                    | 代码    |      | 错误   |                 | 提交   |
-                    +---------+      +-------+                  +--------+
+              ┌─────────────────────────────────────────────┐
+              │         测试驱动自修复循环（TDD Loop）          │
+              └─────────────────────────────────────────────┘
+                                    │
+              ┌─────────────────────v─────────────────────┐
+              │  Understand 阶段                            │
+              │  ls() → glob("**/*.py") → read_file()      │
+              │  → execute("pytest tests/ --collect-only") │
+              └─────────────────────┬─────────────────────┘
+                                    │
+              ┌─────────────────────v─────────────────────┐
+              │  Implement 阶段                             │
+              │  edit_file(src, old_code, new_code)         │
+              │  write_file(tests/test_new.py, content)     │
+              └─────────────────────┬─────────────────────┘
+                                    │
+              ┌─────────────────────v─────────────────────┐
+              │  Verify 阶段                                │
+              │  execute("pytest tests/test_auth.py -v")   │
+              └──────┬──────────────────────┬─────────────┘
+                     │                      │
+                  PASSED                  FAILED
+                     │                      │
+                     v                      v
+         ┌───────────────┐      ┌──────────────────────┐
+         │  Submit 阶段   │      │  Analyze & Fix 阶段   │
+         │  commit_and_  │      │  read_file(src)       │
+         │  open_pr()    │      │  edit_file(fix...)    │
+         │  + 平台通知    │      │  → 回到 Verify        │
+         └───────────────┘      └──────────────────────┘
+                                  (最多 1000 步递归上限)
 ```
 
 Agent 在"测试 -> 失败 -> 分析 -> 修复 -> 重测"的循环中持续迭代，直到测试通过后才进入提交阶段。递归限制（1000 步）防止该循环无限运行。
@@ -64,16 +83,29 @@ Agent 在"测试 -> 失败 -> 分析 -> 修复 -> 重测"的循环中持续迭�
 Open-SWE 的系统提示中包含了明确的测试行为规范，这些规范引导代理进行合理的测试实践：
 
 ```python
-# agent/prompt.py（系统提示中关于测试的关键规范）
-# 核心原则：
-# 1. 仅运行与改动相关的测试，而非整个测试套件
-# 2. 在提交 PR 前运行 linter 和 formatter
-# 3. 遵循仓库 AGENTS.md 中的项目特有指南
+# 文件: agent/prompt.py L170-200（CODING_STANDARDS_SECTION 摘录）
+CODING_STANDARDS_SECTION = """
+### Coding Standards
+
+- Any tests written should always be executed after creating them to ensure they pass.
+    - When running tests, include proper flags to exclude colors/text formatting
+      (e.g., `--no-colors` for Jest, `export NO_COLOR=1` for PyTest).
+    - **Never run the full test suite** (e.g., `pnpm test`, `make test`, `pytest` with no args).
+      Only run the specific test file(s) related to your changes. The full suite runs in CI.
+- If a command fails (test, build, lint, etc.) and you make changes to fix it,
+  always re-run the command after to verify the fix.
+"""
 ```
 
 "仅运行相关测试"这条规范至关重要。在一个大型项目中，完整的测试套件可能需要几十分钟甚至几个小时来运行。如果代理每次修改都运行全部测试，不仅浪费沙箱的计算资源，还会导致代理会话超时。通过限定测试范围，代理可以在几秒到几分钟内获得反馈，实现快速迭代。
 
+同样值得关注的是 `--no-colors` / `export NO_COLOR=1` 的要求：彩色 ANSI 转义序列会污染测试输出，使 LLM 难以准确解析通过/失败数量和错误消息。通过在运行测试时禁用颜色，输出变成纯文本，LLM 的解析准确率显著提升。
+
 这条规范体现了效率与覆盖率之间的平衡。在人类开发中，经验丰富的开发者也遵循同样的模式：修改了认证模块的代码，就运行认证相关的测试；等 CI/CD 去运行完整的测试套件。代理模仿这种行为，将快速反馈优先于完美覆盖。
+
+**设计取舍：为什么在提示词中限制测试范围，而非在工具层强制执行？**
+
+理论上可以在 `execute` 工具层面检测并拒绝全套测试命令（如拦截无参数的 `pytest`）。但这会破坏工具的通用性，且规则很难穷举（`make test`、`tox`、`./run_tests.sh` 等变体无法一一拦截）。通过系统提示引导，LLM 理解了"为什么"不应该运行完整套件（资源浪费、超时风险），从而能够将这条原则泛化应用到各种项目，包括提示词未明确列举的测试框架。这是"教会推理"而非"编码规则"的典型体现。
 
 ## 11.3 测试输出的解析与理解
 
@@ -227,34 +259,50 @@ async def get_agent(config):
 
 ## 11.6 测试与代码质量工具的集成
 
-测试不仅仅是运行 `pytest`。Open-SWE 系统提示要求代理在提交前运行 linter 和 formatter，确保代码质量：
+测试不仅仅是运行 `pytest`。Open-SWE 系统提示要求代理在提交前运行 linter 和 formatter，确保代码质量。系统提示的 `COMMIT_PR_SECTION` 明确规定了提交前必须执行的验证步骤：
 
 ```python
-# 完整的验证流程
-# 1. 单元测试
-execute("cd /repo && python -m pytest tests/test_auth.py -v")
+# 文件: agent/prompt.py（COMMIT_PR_SECTION 摘录）
+COMMIT_PR_SECTION = """
+1. **Run linters and formatters**:
+   **Python** (if repo contains `.py` files):
+   - `make format` then `make lint`
+   
+   **Frontend / TypeScript / JavaScript** (if repo contains `package.json`):
+   - `yarn format` then `yarn lint`
+   
+   **Go** (if repo contains `.go` files):
+   - Figure out the lint/formatter commands (check `Makefile`, `go.mod`, or CI config)
+"""
+```
 
-# 2. 类型检查（如果项目使用）
-execute("cd /repo && mypy src/auth.py")
+完整的 Verify 阶段执行流程如下：
 
-# 3. Linting
-execute("cd /repo && ruff check src/auth.py")
+```python
+# 典型的 Verify 阶段执行序列
+# 1. 运行相关测试（加 NO_COLOR 避免 ANSI 转义污染输出）
+execute("export NO_COLOR=1 && cd /repo && "
+        "python -m pytest tests/test_auth.py -v")
 
-# 4. 自动格式化
-execute("cd /repo && ruff format src/auth.py")
+# 2. 运行 linter（通常通过 make 命令）
+execute("cd /repo && make lint")  # 或 ruff check src/
 
-# 5. 如果格式化修改了文件，重新运行测试确认
-execute("cd /repo && python -m pytest tests/test_auth.py -v")
+# 3. 运行 formatter，修复风格问题
+execute("cd /repo && make format")  # 或 ruff format src/
+
+# 4. 如果 formatter 修改了文件，重新确认测试仍通过
+execute("export NO_COLOR=1 && cd /repo && "
+        "python -m pytest tests/test_auth.py -v")
 ```
 
 代理通过 `AGENTS.md` 文件了解项目特有的质量检查工具和配置：
 
 ```python
-# agent/utils/agents_md.py
-async def read_agents_md_in_sandbox(sandbox_backend, repo_dir):
-    """Read AGENTS.md for project-specific guidelines.
+# 文件: agent/utils/agents_md.py（核心逻辑）
+async def read_agents_md_in_sandbox(sandbox_backend, repo_dir: str) -> str:
+    """Read AGENTS.md from the repo root for project-specific guidelines.
 
-    This file might contain instructions like:
+    May contain instructions like:
     - 'Run `make lint` before committing'
     - 'Use black for formatting, not autopep8'
     - 'Always run integration tests for API changes'
@@ -264,8 +312,10 @@ async def read_agents_md_in_sandbox(sandbox_backend, repo_dir):
         result = sandbox_backend.read_file(agents_md_path)
         return result.content
     except Exception:
-        return ""
+        return ""  # AGENTS.md 不存在时静默返回空字符串
 ```
+
+`read_agents_md_in_sandbox` 在 `server.py` 的仓库初始化阶段被调用，返回内容被注入到系统提示中。这让项目的测试/lint 规范（通常写在 `AGENTS.md` 中）对 Agent 完全可见，无需为每个项目单独配置 Agent。
 
 ## 11.7 测试结果如何反馈到代理循环
 
@@ -353,6 +403,58 @@ SANDBOX_BACKENDS[thread_id] = sandbox_backend
 sandbox_backend = SANDBOX_BACKENDS.get(thread_id)
 ```
 
+## 11.10 测试失败的根因分析策略
+
+当测试失败时，Agent 不是随机地修改代码，而是通过系统化的根因分析来定位问题：
+
+```
+测试失败后的根因分析流程
+
+execute("pytest tests/test_auth.py -v --tb=long")
+→ 输出：FAILED tests/test_auth.py::test_token_refresh
+         AssertionError: Token should be refreshed after 3600s, got None
+
+        +-----------------------+
+        | LLM 解析测试输出      |
+        | 识别：                |
+        | - 失败测试名称        |
+        | - 错误类型            |  
+        | - 期望值 vs 实际值    |
+        | - 失败行号            |
+        +-----------------------+
+                 |
+                 v
+        +-----------------------+
+        | 追溯根因              |
+        | read_file(src/token.py)|
+        | grep("token_refresh") |
+        | → 找到缺失的逻辑      |
+        +-----------------------+
+                 |
+                 v
+        +-----------------------+
+        | 精确修复              |
+        | edit_file(            |
+        |   "src/token.py",     |
+        |   old=..., new=...)   |
+        +-----------------------+
+                 |
+                 v
+        +-----------------------+
+        | 验证修复              |
+        | execute("pytest       |
+        |   tests/test_auth.py  |
+        |   ::test_token_refresh|
+        |   -v")                |
+        +-----------------------+
+```
+
+注意最后一步使用了 `::test_token_refresh` 精确指定单个测试用例，而非重新运行整个文件。这是在快速验证修复（运行单个测试）和覆盖回归（运行相关文件）之间的智能平衡。
+
+**设计取舍：为什么允许 Agent 自主决定何时停止重试，而非设置最大重试次数？**
+
+固定重试次数（如"最多重试 3 次"）看似合理，但实际上过于武断：有些测试失败需要广泛的代码重构（可能需要 10 次尝试），有些则是一行代码就能解决（1 次尝试足够）。通过递归限制（1000 步）提供"全局预算"，而不是"每个测试最多 N 次"，Agent 可以根据任务复杂度自适应地分配迭代预算。LLM 在每次失败后通过分析错误信息自主决定是否继续尝试，这比固定规则更智能，也更符合人类开发者的实际工作方式。
+
 ## 本章小结
 
-本章分析了 Open-SWE 测试执行与验证的完整体系。测试执行复用 `execute` 工具在沙箱中运行命令，这种设计以其灵活性适应了不同项目和测试框架的多样性需求。系统提示中"仅运行相关测试"的规范在效率与覆盖率之间取得了合理平衡。测试输出直接以原始文本形式反馈给 LLM，充分利用了 LLM 理解半结构化文本的能力。"测试 → 失败 → 分析 → 修复 → 重测"的循环是代理自主性的核心体现，受递归限制保护以防无限循环。`ToolErrorMiddleware` 确保测试执行过程中的异常不会中断代理运行，`AGENTS.md` 提供了项目特有的测试指南。整个测试流程与 Git 工作流无缝集成——测试通过是提交 PR 的前置条件，linter 和 formatter 是提交前的必要检查。
+本章分析了 Open-SWE 测试执行与验证的完整体系。测试执行复用通用 `execute` 工具在沙箱中运行命令，以其灵活性适应了不同项目和测试框架（pytest、Jest、Go test、RSpec 等）的多样性需求。系统提示中的关键规范（`agent/prompt.py` 的 `CODING_STANDARDS_SECTION`）明确要求"仅运行相关测试""禁用颜色输出"，在效率与覆盖率之间取得合理平衡。测试输出以原始文本形式反馈给 LLM，充分利用 LLM 理解半结构化文本（PASSED/FAILED 状态、堆栈追踪、错误消息）的能力。"测试 → 失败 → 分析 → 修复 → 重测"的循环是代理自主性的核心体现，`recursion_limit=1000` 提供全局预算而非固定重试次数，给 Agent 自适应分配迭代资源的空间。`ToolErrorMiddleware` 确保测试执行中的沙箱连接异常不会中断 Agent 运行。整个测试流程与 Git 工作流无缝集成——Verify 阶段是 Submit 阶段的前置条件，lint/format 检查是提交 PR 前的必要步骤（`COMMIT_PR_SECTION` 明确要求）。

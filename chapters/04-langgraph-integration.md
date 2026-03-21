@@ -487,6 +487,26 @@ def export_graph_image():
 
 在调试 Agent 行为时，可视化图结构配合 LangSmith 的执行追踪，可以清晰地看到：Agent 在哪个节点做了什么决策、状态在每一步如何变化、哪条边被选中以及为什么。这种可观测性是理解和改进 Agent 行为的基础。
 
+## 关键设计取舍汇总
+
+理解 Open-SWE 的 LangGraph 集成，需要理解背后的设计取舍：
+
+**设计取舍：为什么选择 LangGraph 而非手写 ReAct 循环？**
+
+手写 ReAct 循环（`while True: action = llm(); execute(action)`）更简单直接，代码量更少。但 LangGraph 提供了四个手写循环无法轻易复制的能力：状态检查点持久化（支持任务中断和恢复）、图结构可视化（通过 `draw_mermaid_png` 导出）、LangSmith 自动集成（每个节点自动生成 trace）、中间件系统（在节点执行前后注入行为）。对于生产级的长时间任务，这些能力不是"加分项"而是"必要条件"。
+
+**设计取舍：`AgentState` 为什么用 TypedDict 而非 Pydantic BaseModel？**
+
+Pydantic BaseModel 提供了运行时数据验证和更丰富的类型注解。但 LangGraph 的 `StateGraph` 对 TypedDict 的支持更原生——状态更新使用字典的浅合并语义，而非 Pydantic 的字段设置。`Annotated[list[BaseMessage], add_messages]` 这样的 Reducer 语法也是为 TypedDict 设计的。使用 TypedDict 减少了框架适配的摩擦，代价是失去了 Pydantic 的验证能力。
+
+**设计取舍：路由函数为什么检查 `iteration_count` 而非依赖 LLM 主动停止？**
+
+理想情况下，LLM 在任务完成时会主动停止（不再发出工具调用）。但 LLM 可能因为"我还有更多要检查的事情"而永不停止，或者陷入重复工具调用的循环。通过在路由函数中显式检查 `iteration_count >= max_iterations`，系统提供了一个不依赖 LLM 行为的安全终止机制。这体现了"永远不要完全信任 LLM 的自我调节能力"的设计原则。
+
+**设计取舍：检查点使用 SQLite 而非 Redis 等分布式存储？**
+
+`AsyncSqliteSaver` 是单机的持久化方案，在多节点部署时无法共享状态。但对于 Open-SWE 的典型使用场景（单机或小团队部署），SQLite 的零配置、事务保证和高可靠性远比 Redis 的分布式能力更实用。需要扩展时，LangGraph 提供了替换 checkpointer 的接口，无需修改业务代码。
+
 ## 本章小结
 
-本章深入分析了 Open-SWE 如何利用 LangGraph 的 StateGraph 来编排 Agent 的行为。`AgentState` 定义了 Agent 的全局状态视图，使用消息归约器自动管理对话历史。三个核心节点——Planner（规划）、Agent（决策）、Tools（执行）——各自承担单一职责，通过条件边连接形成 Plan-then-Execute 和 ReAct Loop 两种行为模式。路由函数内置了安全约束（迭代上限、错误限制），确保 Agent 行为可控。检查点机制支持中断恢复和执行回溯。图的结构化设计使得扩展新节点（如代码审查、测试验证）无需修改现有代码。
+本章深入分析了 Open-SWE 如何利用 LangGraph 的 StateGraph 来编排 Agent 的行为。`AgentState` TypedDict 定义了 Agent 的全局状态视图，使用 `add_messages` 归约器自动管理对话历史。三个核心节点——Planner（规划）、Agent（决策）、Tools（执行）——各自承担单一职责，通过条件边连接形成 Plan-then-Execute 和 ReAct Loop 两种行为模式。路由函数内置了迭代上限和错误限制两道安全约束，确保 Agent 行为可控。检查点机制（`AsyncSqliteSaver`）支持中断恢复和执行回溯。图的结构化设计使得扩展新节点（如代码审查、测试验证）无需修改现有代码——新节点和新边直接叠加在现有图结构之上。LangGraph 与 LangSmith 的深度集成提供了从单次工具调用到完整任务的全链路可观测性。

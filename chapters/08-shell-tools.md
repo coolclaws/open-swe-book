@@ -70,16 +70,49 @@ print(result.output)     # stdout 和 stderr 的合并输出
 
 ### 核心流程
 
-Shell 命令从 LLM 决策到结果返回的完整执行路径：
+Shell 命令从 LLM 决策到结果返回的完整执行路径，以及沙箱安全沙盒的各层防护机制：
 
 ```
-LLM (生成 execute 工具调用)
-  +---> execute tool (ToolErrorMiddleware 包装)
-          +---> Sandbox Protocol (统一接口)
-                  +---> Remote Container (云端 Linux 沙箱)
-                          +---> Process (Shell 进程, 超时监控)
-                                  +---> stdout/stderr (输出捕获与合并)
-                                          +---> Result (exit_code + output → LLM)
+LLM 决策层
++-----------------------------------------------+
+| LLM 生成 execute 工具调用                      |
+| {"name": "execute", "args": {"command": "..."}}|
++-----------------------------------------------+
+          |
+          v  ToolErrorMiddleware.awrap_tool_call()
++-----------------------------------------------+
+| 中间件拦截层 (agent/middleware/tool_error_handler.py) |
+| try: handler(request)                          |
+| except Exception as e:                         |
+|   → ToolMessage(status="error", content=...)  |
++-----------------------------------------------+
+          |
+          v  SandboxBackendProtocol.execute()
++-----------------------------------------------+
+| 沙箱后端协议层 (deepagents/backends/protocol.py) |
+| 统一接口：execute(command, timeout=300)         |
+| 实现：LangSmith / Modal / Daytona / Local       |
++-----------------------------------------------+
+          |
+          v  通过 gRPC/API 转发
++-----------------------------------------------+
+| 远程容器执行层 (隔离的 Linux 容器)               |
+| +-----------------------+                      |
+| | Shell Process         |                      |
+| | PID=1234              |                      |
+| | 超时监控: 300s         |                      |
+| | stdout + stderr → 合并 |                     |
+| +-----------------------+                      |
+| 宿主机隔离 / 网络隔离 / 文件系统隔离             |
++-----------------------------------------------+
+          |
+          v  ExecutionResult(exit_code, output)
++-----------------------------------------------+
+| 结果返回层                                      |
+| → ToolMessage(content=output)                  |
+| → LLM 解读 exit_code + output                  |
+| → 决定下一步（重试/继续/报错）                   |
++-----------------------------------------------+
 ```
 
 **设计取舍：** Open-SWE 选择提供一个通用的 `execute` 工具而非为每种操作创建专用工具（如 `run_pytest`、`pip_install`、`make_build`），这是一个深思熟虑的决策。专用工具的优势在于参数验证更严格、LLM 调用成功率更高、可以针对特定场景优化输出格式。但劣势同样明显：工具数量膨胀会增加 LLM 的选择负担，且无法覆盖编程任务中的长尾需求。Open-SWE 采用了"精选专用工具 + 通用 execute 后备"的策略——约 15 个专用工具覆盖高频场景（文件读写、代码搜索、Git 操作），`execute` 作为逃生舱口覆盖一切其他可能。系统提示通过工具描述引导 LLM 优先使用专用工具，仅在必要时回退到 `execute`。
@@ -89,20 +122,17 @@ LLM (生成 execute 工具调用)
 Open-SWE 是一个异步应用，基于 Python 的 `asyncio` 事件循环运行。但沙箱后端的 `execute` 方法通常是同步的（因为底层 SDK 是同步的）。为了避免阻塞事件循环，Open-SWE 大量使用 `asyncio.to_thread` 将同步调用转移到线程池：
 
 ```python
-# agent/server.py
-import asyncio
-
-# 同步的 execute 调用被包装为异步操作
+# 文件: agent/server.py L110-118
 result = await asyncio.to_thread(
     sandbox_backend.execute,
-    f"cd {repo_dir} && git pull origin $(git rev-parse --abbrev-ref HEAD)",
+    f"cd {safe_repo_dir} && git {cred_helper_arg} clone {safe_clean_url} .",
 )
 ```
 
 在 `open_pr.py` 中间件中也可以看到同样的模式：
 
 ```python
-# agent/middleware/open_pr.py
+# 文件: agent/middleware/open_pr.py（概念化）
 has_uncommitted_changes = await asyncio.to_thread(
     git_has_uncommitted_changes, sandbox_backend, repo_dir
 )
@@ -111,7 +141,32 @@ has_unpushed_commits = await asyncio.to_thread(
 )
 ```
 
+真实的 git 工具函数实现如下：
+
+```python
+# 文件: agent/utils/github.py L15-20
+def _run_git(
+    sandbox_backend: SandboxBackendProtocol, repo_dir: str, command: str
+) -> ExecuteResponse:
+    """Run a git command in the sandbox repo directory."""
+    return sandbox_backend.execute(f"cd {repo_dir} && {command}")
+
+def is_valid_git_repo(sandbox_backend: SandboxBackendProtocol, repo_dir: str) -> bool:
+    git_dir = f"{repo_dir}/.git"
+    safe_git_dir = shlex.quote(git_dir)
+    result = sandbox_backend.execute(f"test -d {safe_git_dir} && echo exists")
+    return result.exit_code == 0 and "exists" in result.output
+
+def git_has_uncommitted_changes(sandbox_backend: SandboxBackendProtocol, repo_dir: str) -> bool:
+    result = _run_git(sandbox_backend, repo_dir, "git status --porcelain")
+    return result.exit_code == 0 and bool(result.output.strip())
+```
+
 这种模式是 Python 异步编程中的标准实践。`asyncio.to_thread` 将阻塞操作移到后台线程，事件循环可以继续处理其他任务（如处理消息队列、响应 Slack 消息等）。如果直接在事件循环中执行耗时的 Shell 命令，整个代理的所有并发操作都会被阻塞，严重影响响应性。
+
+**设计取舍：为什么不把沙箱 SDK 全部改为 async？**
+
+将同步 SDK 封装为 async 有两种方式：`asyncio.to_thread`（将同步调用放到线程池）或原生 async SDK（SDK 层面实现 `await`）。Open-SWE 选择了 `asyncio.to_thread` 而非要求各沙箱提供商提供 async SDK，原因是：不同沙箱提供商（LangSmith / Modal / Daytona / Runloop）的 SDK 成熟度参差不齐，部分提供商只有同步 SDK。通过 `asyncio.to_thread` 在应用层统一处理，避免了对各 SDK 的深度改造需求。代价是线程池开销——每次 Shell 调用都会消耗一个线程，但对于 I/O 密集型的 Shell 执行，这个开销几乎可以忽略。
 
 ## 8.4 超时处理机制
 
@@ -315,6 +370,50 @@ def _to_error_payload(e: Exception, request=None) -> dict[str, str]:
 
 这个流程确保了命令执行的每一步都有错误处理覆盖，代理不会因为单个命令失败而崩溃，而是可以看到错误信息并自主调整策略。
 
+## 8.10 多沙箱提供商的命令行为差异
+
+Open-SWE 支持五种沙箱提供商，但它们对 Shell 命令的执行行为存在细微差异：
+
+```python
+# 文件: agent/utils/sandbox.py L1-22
+SANDBOX_FACTORIES = {
+    "langsmith": create_langsmith_sandbox,
+    "daytona": create_daytona_sandbox,
+    "modal": create_modal_sandbox,
+    "runloop": create_runloop_sandbox,
+    "local": create_local_sandbox,
+}
+
+def create_sandbox(sandbox_id: str | None = None):
+    sandbox_type = os.getenv("SANDBOX_TYPE", "langsmith")
+    factory = SANDBOX_FACTORIES.get(sandbox_type)
+    if not factory:
+        supported = ", ".join(sorted(SANDBOX_FACTORIES))
+        raise ValueError(f"Invalid sandbox type: {sandbox_type}. Supported types: {supported}")
+    return factory(sandbox_id)
+```
+
+各提供商在 Shell 执行上的行为对比：
+
+```
++-------------+--------+--------+-----------+------------+
+| 提供商       | 无状态  | 超时   | 工作目录   | 默认 Shell  |
++-------------+--------+--------+-----------+------------+
+| LangSmith   |  是    | 300s   | /          | /bin/bash  |
+| Modal       |  是    | 300s   | /root      | /bin/bash  |
+| Daytona     |  否*   | 300s   | /home/user | /bin/bash  |
+| Runloop     |  是    | 300s   | /          | /bin/sh    |
+| Local       |  否    | 300s   | $HOME      | $SHELL     |
++-------------+--------+--------+-----------+------------+
+* Daytona 支持有状态 Session，但 Open-SWE 默认用无状态模式
+```
+
+这就是为什么 Open-SWE 的所有 Shell 命令都通过 `cd /path && command` 显式指定工作目录：在无状态执行模型下，每次调用都是一个新的 Shell 进程，没有持久的 cwd 状态。`aresolve_sandbox_work_dir()` 的多级回退机制（`get_work_dir` → `pwd` → `$HOME`）正是为了适配这些差异。
+
+**设计取舍：为什么选择无状态执行而非有状态 Session？**
+
+有状态 Session（如 Daytona 的 Session API）允许在同一个 Shell 进程中保持环境变量、工作目录等状态，减少了重复的 `cd` 命令。但无状态执行有三个不可替代的优势：可重现性（每条命令的执行结果不依赖前面的状态）、并发安全（多个工具调用可以并行执行而不相互干扰）、调试友好（失败的命令可以独立复现）。对于 Agent 的使用场景，这些优势远比减少几个 `cd` 命令更重要。
+
 ## 本章小结
 
-本章全面分析了 Open-SWE 的 Shell 执行工具。`execute` 作为 Deep Agents 框架的内置工具，通过沙箱后端协议在隔离的云端容器中执行任意 Shell 命令。异步执行通过 `asyncio.to_thread` 实现，避免阻塞事件循环；超时机制以 5 分钟为默认值保障可靠性；输出捕获合并 stdout 和 stderr 为 LLM 提供完整的执行反馈。安全方面，沙箱隔离提供了根本性的保护，`shlex.quote()` 防止命令注入，凭证通过 API 而非 Shell 写入避免泄露。Shell 访问之所以不可或缺，是因为编程任务的长尾特性——专用工具覆盖核心场景，`execute` 作为通用后备覆盖一切其他可能。
+本章全面分析了 Open-SWE 的 Shell 执行工具。`execute` 作为 Deep Agents 框架的内置工具，通过沙箱后端协议（`SandboxBackendProtocol`）在隔离的云端容器中执行任意 Shell 命令。执行路径经过五层：LLM 决策层 → 中间件层（ToolErrorMiddleware）→ 沙箱协议层 → 远程容器层 → 结果返回层，每层都有错误处理覆盖。异步执行通过 `asyncio.to_thread` 实现，避免阻塞事件循环；超时机制以 5 分钟为默认值保障可靠性；输出捕获合并 stdout 和 stderr 为 LLM 提供完整的执行反馈。安全方面，沙箱隔离提供了根本性的保护，`shlex.quote()`（见 `agent/utils/github.py`）防止命令注入，凭证通过 API 而非 Shell 写入避免泄露。五种沙箱提供商的统一接口通过 `SANDBOX_FACTORIES` 注册机制实现，`create_sandbox()` 根据 `SANDBOX_TYPE` 环境变量动态选择。Shell 访问之所以不可或缺，是因为编程任务的长尾特性——专用工具覆盖核心场景，`execute` 作为通用后备覆盖一切其他可能。

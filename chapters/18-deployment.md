@@ -765,6 +765,32 @@ Open-SWE 作为一个活跃的开源项目，有几个重要的发展方向：
 4. **评估自动化**：将 SWE-bench 评估集成到 CI/CD 中，每次代码变更自动运行评估
 5. **多 Agent 协作**：多个 Agent 实例协作处理大型任务，如大规模代码迁移
 
+## 部署架构的关键设计取舍
+
+**设计取舍：为什么选择 LangGraph Cloud 而非自托管 LangGraph Server？**
+
+自托管 LangGraph Server 提供了完全的控制权和无厂商锁定，但需要维护 Kubernetes/Docker Compose 的运行、处理 LangGraph 服务器的升级、管理持久化存储（PostgreSQL + Redis）。LangGraph Cloud 的优势是零运维——LangChain 团队负责扩容、高可用、升级。代价是数据存储在 LangChain 的基础设施上（需要评估数据安全合规要求）和额外的 SaaS 费用。对于大多数团队，运维成本远高于 Cloud 费用，但对于有严格数据驻留要求的组织（如金融、医疗），自托管是唯一选项。
+
+**设计取舍：为什么用环境变量而非配置文件管理敏感凭证？**
+
+配置文件（`config.yaml`、`secrets.json`）的优势是可读性好、可以版本控制（非敏感部分）。但敏感凭证（API keys、GitHub tokens）存在配置文件中有严重风险：开发者容易不小心 `git add secrets.yaml`，即使 `.gitignore` 也无法 100% 防止误提交。环境变量的优势是与代码严格分离——在容器化部署中，环境变量通过 Kubernetes Secrets 或云服务的密钥管理（AWS SSM / GCP Secret Manager）注入，不存在版本控制中。这是"敏感信息不进代码仓库"原则的最佳实践。
+
+**设计取舍：`SANDBOX_BACKENDS` 字典缓存沙箱实例 vs. 每次请求创建新沙箱？**
+
+每次 Webhook 请求都创建新沙箱可以保证完全的状态隔离，避免不同任务之间的状态污染。但创建沙箱需要 10-30 秒（容器启动、依赖加载），对于同一 thread 的后续消息（如用户补充需求），重新克隆仓库显然是浪费的。通过 `SANDBOX_BACKENDS[thread_id]` 缓存沙箱实例，同一任务的所有消息复用同一个沙箱环境（包括已安装的依赖、已克隆的仓库），既保留了任务内的状态连续性，又通过 `SandboxClientError` 检测到沙箱失效时自动重建。
+
+**设计取舍：Webhook 签名验证为什么使用 `hmac.compare_digest` 而非 `==` 比较？**
+
+```python
+# 安全做法
+return hmac.compare_digest(expected_signature, actual_signature)
+
+# 不安全的做法（Open-SWE 明确避免）
+return expected_signature == actual_signature
+```
+
+字符串的 `==` 操作在 CPython 中使用短路比较——一旦发现不匹配的字符就立即返回 False。这意味着比较时间与正确前缀的长度成正比，攻击者可以通过测量响应时间来逐位猜测正确的 HMAC 值（时序攻击）。`hmac.compare_digest` 使用恒定时间比较，无论字符串在哪里不匹配，比较时间都相同，消除了时序攻击向量。这个细节体现了生产安全代码的严谨性。
+
 ## 本章小结
 
-Open-SWE 的部署与扩展设计围绕几个核心原则展开：Docker 化确保环境一致性，环境变量外部化实现配置与代码分离，可插拔的沙箱系统避免厂商锁定，无状态的服务器设计支持水平伸缩。从本地开发（`langgraph dev`）到生产部署（LangGraph Cloud 或自托管），Open-SWE 提供了渐进式的部署路径。通过工具和中间件的扩展机制，组织可以在不 fork 代码库的前提下定制 Agent 的行为。安全措施（webhook 签名验证、Token 加密、组织白名单）为生产环境提供了必要的保护。整个部署架构的设计目标是让团队能够快速上手、渐进扩展，最终构建出适合自身需求的生产级编码 Agent。
+Open-SWE 的部署与扩展设计围绕几个核心原则展开：Docker 化确保环境一致性，环境变量外部化实现配置与代码分离（敏感凭证通过 K8s Secrets 注入），可插拔的沙箱系统（`SANDBOX_FACTORIES` 注册机制）避免厂商锁定，`SANDBOX_BACKENDS[thread_id]` 缓存实现沙箱复用，无状态的 FastAPI 服务支持水平伸缩。从本地开发（`langgraph dev`）到生产部署（LangGraph Cloud 或自托管），Open-SWE 提供了渐进式的部署路径。通过工具列表和中间件列表的扩展机制，组织可以在不 fork 代码库的前提下定制 Agent 的行为。Webhook 安全措施（HMAC 签名验证用 `hmac.compare_digest`、Token 加密、组织白名单）为生产环境提供了必要的保护。整个部署架构的设计目标是让团队能够快速上手、渐进扩展，最终构建出适合自身需求的生产级编码 Agent。

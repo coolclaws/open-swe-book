@@ -21,31 +21,45 @@ model = make_model(
 
 在长时间运行的编码任务中，Agent 可能需要进行 50 到 100 轮工具调用。如果每轮响应都产生大量 token，累积的对话历史会迅速耗尽上下文窗口。将单次输出限制在 20K tokens，既保证了 Agent 有足够空间进行详细的代码编写和推理，又为后续轮次留出了空间。
 
-### 核心流程
+### 核心流程：上下文窗口容量分配
 
-上下文窗口的容量按优先级分配给四个主要消费者：
+上下文窗口的容量按优先级分配给四个主要消费者，同时消息队列中间件在每轮推理前可能注入新消息：
 
 ```
-+------------------+  固定开销，每轮对话必须存在
-| System Prompt    |  （工作环境 + 任务框架 + 工具定义 + AGENTS.md）
-+------------------+
-        |
-        v
-+------------------+  随对话轮次持续增长
-| Message History  |  （Human/AI 消息 + 工具调用记录）
-+------------------+
-        |
-        v
-+------------------+  单次可能很大（测试输出、文件内容）
-| Tool Results     |  （execute / read_file / grep 返回值）
-+------------------+
-        |
-        v
-+------------------+  每次响应上限 20K tokens
-| LLM Response     |  （代码生成 + 推理 + 工具调用请求）
-+------------------+
-
-总量约束：Context Window ≤ 200K tokens
++----------------------------------------+
+|          Context Window (≤200K tokens) |
++----------------------------------------+
+|                                        |
+|  +----------------------------------+  |
+|  | System Prompt  [固定开销]        |  |
+|  | working_env + task_framework     |  |
+|  | + tool_usage + agents_md         |  |
+|  +----------------------------------+  |
+|          |  每轮必须存在                 |
+|          v                             |
+|  +----------------------------------+  |
+|  | Message History  [累积增长]      |  |
+|  | HumanMsg → AIMsg → ToolMsg → ... |  |
+|  +----------------------------------+  |
+|          |  每次工具调用后追加             |
+|          v                             |
+|  +----------------------------------+  |
+|  | Tool Results  [最大变量来源]      |  |
+|  | execute/read_file/grep 返回值    |  |
+|  +----------------------------------+  |
+|          |  before_model 注入           |
+|          v                             |
+|  +----------------------------------+  |
+|  | Queued Messages  [动态注入]      |  |  <-- check_message_queue_before_model
+|  | Slack/GitHub/Linear 排队消息     |  |
+|  +----------------------------------+  |
+|          |                             |
+|          v                             |
+|  +----------------------------------+  |
+|  | LLM Response  [硬上限 20K]       |  |
+|  | 代码生成 + 推理 + 工具调用请求   |  |
+|  +----------------------------------+  |
++----------------------------------------+
 ```
 
 System Prompt 占据固定份额，Message History 随轮次累积，Tool Results 是最大的变量来源。LLM Response 设有 `max_tokens=20_000` 的硬上限，确保单次输出不会挤占后续轮次的可用空间。
@@ -57,63 +71,112 @@ System Prompt 占据固定份额，Message History 随轮次累积，Tool Result
 Open-SWE 的系统提示词（system prompt）是上下文窗口中最重要的固定开销。`construct_system_prompt()` 函数动态组装系统提示，包含工作环境说明、任务执行框架、工具定义、代码规范等多个模块：
 
 ```python
-# agent/prompt.py
+# 文件: agent/prompt.py L370-395
 def construct_system_prompt(
-    working_directory: str,
-    linear_project_id: str | None = None,
-    linear_team_key: str | None = None,
-    agents_md: str | None = None,
+    working_dir: str,
+    linear_project_id: str = "",
+    linear_issue_number: str = "",
+    agents_md: str = "",
 ) -> str:
-    prompt_sections = [
-        WORKING_ENVIRONMENT,
-        TASK_EXECUTION_FRAMEWORK,
-        TOOL_DEFINITIONS,
-        CODE_STANDARDS,
-        CRITICAL_REQUIREMENTS,
-    ]
-
+    agents_md_section = ""
     if agents_md:
-        prompt_sections.append(
-            f"## Repository-Specific Guidelines\n\n{agents_md}"
+        agents_md_section = (
+            "\nThe following text is pulled from the repository's AGENTS.md file. "
+            "It may contain specific instructions and guidelines for the agent.\n"
+            "<agents_md>\n"
+            f"{agents_md}\n"
+            "</agents_md>\n"
         )
+    return SYSTEM_PROMPT.format(
+        working_dir=working_dir,
+        linear_project_id=linear_project_id or "<PROJECT_ID>",
+        linear_issue_number=linear_issue_number or "<ISSUE_NUMBER>",
+        agents_md_section=agents_md_section,
+    )
+```
 
-    return "\n\n".join(prompt_sections)
+实际的 `SYSTEM_PROMPT` 是多个 section 的拼接：
+
+```python
+# 文件: agent/prompt.py L355-368
+SYSTEM_PROMPT = (
+    WORKING_ENV_SECTION        # 沙箱工作目录、超时规则
+    + FILE_MANAGEMENT_SECTION  # 文件操作规范
+    + TASK_OVERVIEW_SECTION    # 任务背景说明
+    + TASK_EXECUTION_SECTION   # Understand→Implement→Verify→Submit 流程
+    + TOOL_USAGE_SECTION       # 各工具使用指南
+    + TOOL_BEST_PRACTICES_SECTION
+    + CODING_STANDARDS_SECTION # 代码规范（禁止备份文件等）
+    + CORE_BEHAVIOR_SECTION
+    + DEPENDENCY_SECTION
+    + CODE_REVIEW_GUIDELINES_SECTION
+    + COMMUNICATION_SECTION
+    + EXTERNAL_UNTRUSTED_COMMENTS_SECTION
+    + COMMIT_PR_SECTION        # PR 提交详细规范
+    + "\n{agents_md_section}\n"
+)
 ```
 
 这个设计有一个微妙但重要的考量：`AGENTS.md` 文件的内容被动态注入到系统提示中。这意味着如果目标仓库有一个非常大的 `AGENTS.md` 文件，系统提示的 token 开销会显著增加，进而压缩可用于对话历史的空间。
 
 将仓库特定的指南放在系统提示中而不是作为普通消息传递，是因为系统提示在每轮对话中都会被模型"看到"，确保 Agent 始终遵循项目规范。这是一种"宁愿牺牲对话历史空间，也要保证行为一致性"的权衡。
 
+**设计取舍：为什么不把 AGENTS.md 作为第一条 HumanMessage 传递？**
+
+将 AGENTS.md 内容嵌入 System Prompt 而非对话历史有三个关键原因：第一，System Prompt 对 Claude/GPT-4 的遵从权重更高——它是"指令"而非"信息"；第二，对话历史可能随着轮次增加被截断（部分模型实现会丢弃早期消息），而 System Prompt 始终保留；第三，System Prompt 的内容不会被误解为"用户在说这些话"，避免了角色混淆。代价是每轮调用都必须发送完整的 System Prompt，对于非常大的 AGENTS.md（>5K tokens），每次调用的 token 成本会显著增加。
+
 ## 13.3 消息队列与上下文注入
 
 Open-SWE 的一个独特设计是消息队列机制。当 Agent 正在执行长时间任务时，用户可能通过 Slack、Linear 或 GitHub 发送后续消息。这些消息不会丢失，而是被暂存在 LangGraph 的 store 中：
 
 ```python
-# agent/middleware/check_message_queue.py
-@before_model
-async def check_message_queue_before_model(state, config):
-    thread_id = config["configurable"]["thread_id"]
-    store = config["configurable"]["store"]
-
-    # 从 store 中读取排队的消息
-    namespace = ("queue", thread_id)
-    queued_items = await store.alist(namespace)
-
-    if not queued_items:
+# 文件: agent/middleware/check_message_queue.py L47-115
+@before_model(state_schema=LinearNotifyState)
+async def check_message_queue_before_model(state, runtime):
+    """Middleware that checks for queued messages before each model call."""
+    config = get_config()
+    thread_id = config.get("configurable", {}).get("thread_id")
+    if not thread_id:
         return None
 
-    # 将排队消息转换为 HumanMessage 注入对话
-    new_messages = []
-    for item in queued_items:
-        blocks = await _build_blocks_from_payload(item.value)
-        new_messages.append(HumanMessage(content=blocks))
-        # 处理后从队列中删除
-        await store.adelete(namespace, item.key)
+    store = get_store()
+    if store is None:
+        return None
 
-    return {"messages": new_messages}
+    namespace = ("queue", thread_id)
+    queued_item = await store.aget(namespace, "pending_messages")
+    if queued_item is None:
+        return None
+
+    queued_messages = queued_item.value.get("messages", [])
+    # 早期删除，防止重复处理
+    await store.adelete(namespace, "pending_messages")
+
+    if not queued_messages:
+        return None
+
+    content_blocks = []
+    for msg in queued_messages:
+        content = msg.get("content")
+        if isinstance(content, dict) and ("text" in content or "image_urls" in content):
+            blocks = await _build_blocks_from_payload(content)
+            content_blocks.extend(blocks)
+        elif isinstance(content, list):
+            content_blocks.extend(content)
+        elif isinstance(content, str) and content:
+            content_blocks.append({"type": "text", "text": content})
+
+    if not content_blocks:
+        return None
+
+    return {"messages": [{"role": "user", "content": content_blocks}]}
 ```
 
 每条注入的消息都会增加上下文的 token 使用量。`_build_blocks_from_payload` 函数处理多种格式的消息内容，包括文本和图像——图像内容经过 base64 编码后尤其占用大量 token。
+
+**消息注入的时序控制**
+
+注意代码中"早期删除"（`await store.adelete` 在处理前执行）的设计：这防止了中间件因异常重新运行时重复注入同一条消息。宁愿因异常丢失一条消息，也不能因重复注入导致 Agent 行为混乱。这是一个典型的"最多一次"（at-most-once）交付语义选择，优先保证状态一致性。
 
 相比于丢弃用户的后续消息或在任务完成后才处理它们，实时注入机制让 Agent 能够根据新信息调整行为。例如，用户可能在 Agent 实现功能的过程中补充了一个重要的边界条件。这种"中断感知"能力是生产级 Agent 的关键特性。
 
@@ -229,22 +292,46 @@ async def _get_or_create_sandbox(thread_id: str, config: dict):
 `extract_text_content()` 工具函数处理不同模型 API 返回的消息格式差异，确保消息内容以高效的形式存储在对话历史中：
 
 ```python
-# agent/utils/messages.py
-def extract_text_content(content) -> str:
+# 文件: agent/utils/messages.py L1-25
+def extract_text_content(content: str | list[ContentBlock]) -> str:
+    """Extract human-readable text from model message content.
+
+    Supports:
+    - Plain strings
+    - OpenAI-style content blocks (list of {"type": "text", "text": ...})
+    - Dict wrappers with nested "content" or "text"
+    """
     if isinstance(content, str):
         return content.strip()
 
-    if isinstance(content, list):
-        texts = []
-        for item in content:
-            if isinstance(item, dict) and "text" in item:
-                texts.append(item["text"])
-        return " ".join(texts).strip()
+    if not isinstance(content, list):
+        return ""
 
-    return ""
+    text = ""
+    for item in content:
+        if isinstance(item, dict) and "text" in item:
+            text += item["text"]
+
+    return text.strip()
 ```
 
 这个看似简单的函数实际上是上下文管理的一个关键组件。通过规范化消息格式，它防止了冗余的元数据（如 content type 标记、空的 image_url 字段等）占用宝贵的上下文空间。
+
+`extract_text_content` 在 `ensure_no_empty_msg` 中间件中被调用，用于判断 LLM 响应是否"有意义"：
+
+```python
+# 文件: agent/middleware/ensure_no_empty_msg.py（概念化展示）
+has_content = bool(extract_text_content(last_message.content))
+has_tool_calls = bool(last_message.tool_calls)
+# 如果既没有文本又没有工具调用，注入 no_op 工具调用
+# 防止 LangGraph 图因"空消息"意外终止
+if not has_content and not has_tool_calls:
+    return inject_no_op_tool_call(state)
+```
+
+**设计取舍：为什么不直接判断 `len(content) > 0`？**
+
+LLM API 返回的消息内容可能是多种格式：纯字符串、内容块列表（OpenAI 格式）、或包含 `type: "text"` 的字典列表。直接用 `len()` 无法区分"空字符串"、"空列表"和"只包含空文本块的列表"。`extract_text_content` 统一提取并 strip 后判空，确保了准确性。这比为每种格式写 if/elif 更健壮，也更易维护。
 
 ## 13.10 子 Agent 与上下文隔离
 
@@ -273,6 +360,78 @@ Open-SWE 支持通过 Deep Agents 框架生成子 Agent（subagent）来处理�
 
 5. **设置合理的递归限制**：防止 Agent 陷入循环导致上下文溢出。
 
+## 13.11 上下文窗口压力的完整管理流程图
+
+将本章所有机制整合为一张完整的流程图，展示上下文管理在 Agent 生命周期中如何发挥作用：
+
+```
+任务开始
+  |
+  v
++--------------------------------+
+| 系统提示构造（固定开销）         |
+| construct_system_prompt()      |
+| sections 总计 ~3K-10K tokens   |
+| + AGENTS.md 动态注入            |
++--------------------------------+
+  |
+  v  每轮 LLM 调用前
++--------------------------------+
+| before_model 中间件             |
+| check_message_queue            |
+| → 有排队消息? → 注入 HumanMsg  |
+| → 无排队消息? → 跳过           |
++--------------------------------+
+  |
+  v
++--------------------------------+
+| LLM 推理                       |
+| input tokens = system +        |
+|               history +        |
+|               queued_msgs      |
+| max_tokens = 20,000            |
++--------------------------------+
+  |
+  +---> 产生工具调用?
+  |            |
+  |           Yes
+  |            v
+  |   +------------------+
+  |   | 工具执行          |
+  |   | Tool Results     |
+  |   | 追加到 History   |
+  |   +------------------+
+  |            |
+  |            +----> 回到 before_model (循环)
+  |
+  No (无工具调用)
+  |
+  v
++--------------------------------+
+| after_model 中间件              |
+| ensure_no_empty_msg            |
+| → 有内容 + 已完成? → 允许结束  |
+| → 无内容? → 注入 no_op 调用    |
++--------------------------------+
+  |
+  v  (无 tool_calls 且已完成)
++--------------------------------+
+| after_agent 中间件              |
+| open_pr_if_needed              |
+| → 有未提交变更? → 自动提交     |
++--------------------------------+
+  |
+  v
+任务结束
+```
+
+**关键数字参考：**
+- System Prompt：约 3K-10K tokens（含 AGENTS.md）
+- 单轮工具结果：通常 0.5K-5K tokens（测试日志可达 20K+）
+- 最大响应：20K tokens（`max_tokens` 硬限制）
+- 递归上限：1000 步（`recursion_limit`）
+- 上下文窗口：200K tokens（claude-opus-4-6）
+
 ## 本章小结
 
-上下文管理是构建可靠的长时间运行 Agent 的核心工程挑战之一。Open-SWE 通过多种策略来应对这一挑战：精心设计的系统提示控制固定开销，消息队列机制实现新信息的实时注入，工具设计遵循"最小输出"原则以控制上下文膨胀，递归限制防止无限循环导致的上下文溢出，状态检查点支持中断后的高效恢复，沙箱环境作为外部记忆减轻 context window 的压力，子 Agent 机制实现上下文隔离。这些设计共同构成了一个在有限 context window 约束下仍然能够处理复杂、长时间软件工程任务的 Agent 系统。理解这些设计决策，对于构建任何生产级 AI Agent 都具有重要的参考价值。
+上下文管理是构建可靠的长时间运行 Agent 的核心工程挑战之一。Open-SWE 通过多种策略来应对这一挑战：精心设计的系统提示控制固定开销（`construct_system_prompt()` 通过多 section 拼接，`AGENTS.md` 动态注入），消息队列机制实现新信息的实时注入（`check_message_queue_before_model` 在每轮推理前检查并注入排队消息），工具设计遵循"最小输出"原则以控制上下文膨胀（系统提示明令禁止运行完整测试套件），递归限制防止无限循环导致的上下文溢出（`recursion_limit=1000`），状态检查点支持中断后的高效恢复，沙箱环境作为外部记忆减轻 context window 的压力，子 Agent 机制实现上下文隔离，`extract_text_content()` 规范化消息格式防止格式噪音浪费 token。这些设计共同构成了一个在有限 context window 约束下仍然能够处理复杂、长时间软件工程任务的 Agent 系统。理解这些设计决策，对于构建任何生产级 AI Agent 都具有重要的参考价值。

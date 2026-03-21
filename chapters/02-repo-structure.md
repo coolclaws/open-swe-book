@@ -409,6 +409,24 @@ async def test_file_read(tmp_repo):
 
 测试目录镜像了源代码的结构：`tests/unit/test_tools.py` 对应 `open_swe/tools/`，`tests/integration/test_agent.py` 对应完整的 Agent 流程。`fixtures/` 目录包含测试用的样本仓库、Issue 描述、预期的 Patch 输出等数据。
 
+## 仓库结构的关键设计取舍
+
+**设计取舍：为什么把所有源码放在顶层包 `open_swe/` 而非 `src/open_swe/`（src layout）？**
+
+Python 社区对"src layout"（将包放在 `src/` 目录下）有强烈的推荐，因为它能防止"意外导入工作目录中的包"问题。但直接将包放在根目录（flat layout）更简洁，`PYTHONPATH=.` 就能工作，不需要额外的 `pip install -e .` 步骤。Open-SWE 选择 flat layout 是为了降低新贡献者的上手门槛，代价是需要确保 CI 环境中总是通过 `pip install -e .` 安装包，而不是直接运行源码目录。
+
+**设计取舍：为什么 `evaluation/` 模块放在 `open_swe/` 包内而非独立的 `eval/` 顶层目录？**
+
+将评估代码作为独立顶层目录（`eval/`）的好处是清晰分离"产品代码"和"研究代码"，避免评估代码的依赖（`datasets`、`docker` 等）污染核心包。但放在包内的好处是评估代码可以直接导入 `open_swe.agent` 等核心模块，无需处理相对导入问题。通过 `pyproject.toml` 的 `optional-dependencies`（`eval = ["datasets", "docker"]`），评估依赖只在需要时安装，实现了逻辑上的分离而不牺牲代码的可访问性。
+
+**设计取舍：为什么选择 `Makefile` 而非 `invoke`、`taskipy` 等 Python 原生任务运行器？**
+
+Python 原生任务运行器的优势是跨平台兼容性更好（Makefile 在 Windows 上需要 WSL 或 Git Bash）。但 `Makefile` 是开源项目的通用语言——大多数开发者无论技术背景都知道 `make test`、`make lint`、`make build`。对于一个面向广泛开发者社区的开源项目，降低"运行命令"的认知成本比追求 Python 原生性更重要。
+
+**设计取舍：为什么 `pyproject.toml` 的核心依赖使用 `>=` 约束而非精确锁版本？**
+
+精确锁版本（`langgraph==0.2.15`）确保了完全可复现的环境，但会导致依赖频繁过时，给 CI 维护带来负担。`>=` 约束（`langgraph>=0.2.0`）允许安装最新兼容版本，但可能引入非预期的 breaking changes。Open-SWE 使用 `>=` 是因为它的核心依赖（LangGraph、LangChain）处于快速迭代阶段，新版本通常包含重要的 bug 修复。通过 CI 中的 `pip install` 测试（而非锁文件），Open-SWE 能更早发现依赖变更的影响。生产部署时，可以通过 `pip freeze > requirements-lock.txt` 生成锁文件使用。
+
 ## 本章小结
 
-本章从宏观到微观地剖析了 Open-SWE 的代码仓库结构。顶层分为源代码（`open_swe/`）、测试（`tests/`）、配置（`configs/`）、脚本（`scripts/`）四大部分。核心包内部按职责划分为 `agent/`、`tools/`、`graph/`、`prompts/`、`evaluation/`、`utils/` 六个子模块，模块间的依赖方向从不稳定指向稳定。配置管理采用现代化的 `pyproject.toml`，入口脚本通过 `asyncio.run()` 桥接同步与异步世界。这种结构的核心设计哲学是关注点分离——让每个模块只做一件事，做好一件事。
+本章从宏观到微观地剖析了 Open-SWE 的代码仓库结构。顶层分为源代码（`open_swe/`）、测试（`tests/`）、配置（`configs/`）、脚本（`scripts/`）四大部分。核心包内部按职责划分为 `agent/`、`tools/`、`graph/`、`prompts/`、`evaluation/`、`utils/` 六个子模块，模块间的依赖方向从不稳定指向稳定（`utils` → `tools` → `agent` → `graph`）。配置管理采用现代化的 `pyproject.toml`，核心依赖用 `>=` 约束以跟进上游快速迭代，评估依赖作为可选依赖隔离。入口脚本通过 `asyncio.run()` 桥接同步与异步世界。测试结构镜像源码结构（unit/integration/fixtures），`asyncio_mode = "auto"` 消除了 `@pytest.mark.asyncio` 的重复噪声。这种结构的核心设计哲学是关注点分离——让每个模块只做一件事，做好一件事。

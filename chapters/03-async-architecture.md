@@ -398,6 +398,30 @@ async def parse_ast(file_content: str):
 
 **设计取舍：** Open-SWE 选择 async-first 而非 sync-first 的架构，是一个影响深远的决策。sync-first 方案的优势在于代码更简单直观、调试更容易、对开发者的异步编程经验无要求，并且可以在后期通过线程池或 `concurrent.futures` 逐步引入并发。然而，在一个已经以同步方式构建的代码库中"渐进式"引入异步是极其痛苦的——`async` 的传染性意味着一旦底层函数变为异步，所有调用者都必须跟着改变。Open-SWE 从项目初期就选择 async-first，避免了这种"异步改造"的痛苦。代价是所有贡献者都必须熟悉 `async/await`、`asyncio.gather`、取消传播等概念，入门门槛更高。但考虑到编码 Agent 超过 90% 的时间花在 I/O 等待上，async-first 带来的并发能力不是锦上添花，而是性能的刚需。
 
+### 异步调用链的关键路径
+
+理解 Open-SWE 的异步架构，关键是掌握"同步/异步边界"在哪里：
+
+```
+同步世界 (HTTP Webhook 响应)
+  │
+  │  asyncio.run() 或 FastAPI 的 async endpoint
+  ▼
+异步世界 (整个 Agent 运行期间)
+  │
+  ├── await langgraph_client.runs.create(...)   ← 异步 HTTP
+  ├── await asyncio.to_thread(sandbox.execute) ← 同步 SDK → 线程池
+  ├── await asyncio.to_thread(sandbox.read_file)
+  ├── await llm.ainvoke(messages)              ← 原生 async
+  └── await asyncio.gather(tool1, tool2, ...)  ← 并发工具调用
+  │
+  │  BackgroundTask 结束，HTTP 响应早已返回
+  ▼
+GitHub/Slack/Linear 评论通知 (异步发送)
+```
+
+沙箱 SDK 调用（`sandbox.execute`、`sandbox.read_file`）是唯一需要通过 `asyncio.to_thread` 桥接的部分，因为这些 SDK 提供的是同步接口。所有 LangChain/LangGraph 相关的调用（LLM 推理、Store 操作、HTTP 请求）都有原生的 async 版本，可以直接 `await`。
+
 ## 性能影响的实际度量
 
 在 SWE-bench 的评估场景中，异步架构的性能优势是可度量的。以下是一组典型的对比数据（概念性）：
@@ -428,6 +452,24 @@ async def benchmark_concurrency():
 
 对于本地文件操作，并发的收益较小（毫秒级别）。但对于 LLM API 调用——这是 Agent 运行时的主要瓶颈——并发可以带来 3-5 倍的吞吐量提升。当 Open-SWE 在 SWE-bench 上批量评估数百个实例时，这个加速的累积效果是巨大的。
 
+## 异步架构的关键设计取舍
+
+**设计取舍：为什么使用 `asyncio` 而非多线程（threading）来实现并发？**
+
+Python 的 GIL（全局解释器锁）意味着多线程在 CPU 密集型任务中无法实现真正的并行。但 Agent 的主要瓶颈是 I/O（网络请求、子进程执行），GIL 在 I/O 等待期间会自动释放，多线程也能实现并发。`asyncio` 相比多线程的优势在于：更低的内存开销（协程比线程轻量 100 倍以上）、更显式的并发控制（`await` 是唯一的调度点，没有隐式切换）、更容易推理共享状态（单线程内的协程不存在数据竞争）。代价是 CPU 密集型任务会阻塞事件循环，需要用 `asyncio.to_thread` 转移到线程池（这也是 Open-SWE 的沙箱调用模式）。
+
+**设计取舍：`asyncio.gather` 的并发工具调用 vs. 顺序执行的适用边界？**
+
+并发调用（`asyncio.gather`）减少总等待时间，但增加了错误处理的复杂度：一个工具失败是否应该取消其他工具？依赖关系如何处理（工具 B 需要工具 A 的结果）？Open-SWE 的原则是：**输出相互独立的工具调用可以并发**（如同时读取多个文件、同时搜索多个模式），**有依赖关系的工具调用必须顺序**（如先搜索找到文件路径，再读取该文件）。LLM 在生成工具调用时会自然地将独立调用放在同一轮次，LangGraph 的工具节点并发执行该轮次的所有调用。
+
+**设计取舍：为什么 `@asynccontextmanager` 而非 `try/finally` 直接管理资源？**
+
+`try/finally` 是 Python 的基础资源管理模式，可读性高。但对于沙箱这样的资源（创建可能失败、清理需要确保执行），`@asynccontextmanager` 的优势在于：可以在 `async with` 语句中使用，支持错误传播的同时保证清理；可以方便地封装复杂的设置和清理逻辑；支持嵌套使用（如同时管理多个沙箱）。Open-SWE 的沙箱管理使用上下文管理器模式，确保无论 Agent 因何原因结束，沙箱都会被正确清理，不会产生计费孤儿资源。
+
+**设计取舍：重试策略为什么使用指数退避而非固定间隔？**
+
+LLM API 的限流（rate limit）和 GitHub API 的限速通常在短时间内会恢复，但如果所有被限流的客户端在同一时刻重试，会形成"重试风暴"再次触发限流。指数退避（每次重试等待时间加倍，如 1s→2s→4s→8s）配合随机抖动（jitter）能有效避免重试风暴，让服务器有时间恢复。固定间隔重试的问题是：如果间隔设太短会加剧 API 压力；设太长会不必要地增加等待时间。指数退避是这两个目标的最优平衡点。
+
 ## 本章小结
 
-本章深入分析了 Open-SWE 的异步架构设计。编码 Agent 天然是 I/O 密集型应用，`async/await` 使得在等待 LLM 响应和子进程执行的同时可以处理其他任务。代码库中的核心异步模式包括：异步工具执行（`asyncio.create_subprocess_shell`）、并发工具调用（`asyncio.gather`）、异步上下文管理器（`@asynccontextmanager`）。错误处理采用结构化异常传播、取消传播、带退避的重试三层策略。异步架构的代价——调试复杂度、心智模型门槛、同步库兼容性——通过结构化日志、封装模式和 `asyncio.to_thread` 得到了有效缓解。
+本章深入分析了 Open-SWE 的异步架构设计。编码 Agent 天然是 I/O 密集型应用，`async/await` 使得在等待 LLM 响应和子进程执行的同时可以处理其他任务。代码库中的核心异步模式包括：异步工具执行（`asyncio.create_subprocess_shell`）、并发工具调用（`asyncio.gather`，适用于输出独立的工具）、异步上下文管理器（`@asynccontextmanager`，用于沙箱生命周期管理）。错误处理采用结构化异常传播、取消传播、带指数退避的重试三层策略。异步架构的代价——调试复杂度、心智模型门槛、同步库兼容性——通过结构化日志、封装模式和 `asyncio.to_thread`（沙箱同步 SDK 的桥接方案）得到了有效缓解。

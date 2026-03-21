@@ -440,6 +440,40 @@ async def create_github_pr(repo_owner, repo_name, github_token, title,
 
 每个步骤都有对应的错误处理和日志记录，确保在任何环节出错时都能追溯到原因。系统提示中还强调了一个关键行为规范："Never claim PR success without explicit confirmation from the tool"——代理必须等待工具返回成功结果后才能向用户声称 PR 已创建，防止虚假成功报告。
 
+## Git 集成的关键设计取舍
+
+**设计取舍：为什么把 Git 工作流封装为单一工具 `commit_and_open_pr` 而非多个独立工具？**
+
+替代方案是提供 `git_add`、`git_commit`、`git_push`、`create_pr` 四个独立工具，让 LLM 自行编排。独立工具的优势是更细粒度的控制（可以分多次提交、可以修改已有提交）。但封装为单一原子工具有三个关键优势：第一，减少 LLM 犯错的机会——单个工具调用比四个连续调用更不容易出现中间状态失败；第二，系统提示中的规范更清晰（"完成后调用 commit_and_open_pr"而非"记得按顺序调用 git_add → git_commit → git_push → create_pr"）；第三，工具内部可以实现更复杂的逻辑（如检测已有 PR、处理冲突），而无需 LLM 参与这些实现细节。
+
+**设计取舍：为什么以 Draft PR 状态创建而非直接合并？**
+
+直接合并到主分支省去了人类审查步骤，但风险极高——Agent 可能误解需求、引入 bug 或破坏 CI。Draft PR 提供了一个"可见但不可合并"的中间状态：工作成果保存在 GitHub 上（不会因沙箱被销毁而丢失），但需要人类显式 approve 才能合并。这是"自主执行 + 人类确认"的权衡点，也是目前 LLM 能力边界下最合理的设计。
+
+**设计取舍：为什么使用固定的 Bot 身份（`open-swe[bot]`）而非模拟触发用户的身份？**
+
+模拟用户身份的 commits 在 Git 历史中看起来更自然（像是用户自己做的修改）。但这会混淆代码归属，使得 `git blame` 结果误导性地指向用户。使用专用 Bot 身份（`open-swe[bot]`）让 Git 历史清晰区分人类和 AI 的贡献，也满足一些合规要求（某些组织要求所有自动化提交使用可识别的机器人账号）。在调试时，看到 `open-swe[bot]` 的提交立刻就知道这是 Agent 的工作，无需猜测。
+
+**设计取舍：为什么通过 `write_file` API 而非 Shell echo 写入 Git 凭证？**
+
+```python
+# 文件: agent/utils/github.py L63-73（正确做法）
+_CRED_FILE_PATH = "/tmp/.git-credentials"
+
+def setup_git_credentials(sandbox_backend, token: str) -> None:
+    sandbox_backend.write_file(
+        _CRED_FILE_PATH,
+        f"https://x-access-token:{token}@github.com\n"
+    )
+
+# 错误做法（Open-SWE 明确避免）：
+# sandbox_backend.execute(
+#     f"echo 'https://x-access-token:{token}@github.com' > /tmp/.git-credentials"
+# )
+```
+
+Shell echo 命令会让 token 出现在进程列表（`ps aux | grep echo`）和 Shell 历史记录中，是一个经典的凭证泄露路径。通过 `write_file` API 直接写入文件，token 只存在于内存和文件系统中，不经过任何 Shell 进程。这是安全编程的基本原则：最小化敏感信息的暴露面。
+
 ## 本章小结
 
-本章全面分析了 Open-SWE 的 Git 操作集成。底层 Git 命令通过 `github.py` 中的辅助函数封装，提供了统一的错误处理和安全转义；`commit_and_open_pr` 工具将完整的 Git 工作流封装为单一的原子操作，支持 Conventional Commits 格式的 PR 标题和结构化的 PR body；`open_pr_if_needed` 中间件作为安全网确保代理的工作成果不会丢失。分支管理采用 `open-swe/{thread_id}` 命名模式实现唯一性和可追溯性，凭证通过 API 写入和 `try/finally` 自动清理来保障安全。整个设计体现了"确定性兜底，LLM 主导"的分层哲学——让 LLM 专注于创造性的编码工作，让确定性代码负责操作可靠性。
+本章全面分析了 Open-SWE 的 Git 操作集成。底层 Git 命令通过 `agent/utils/github.py` 中的 `_run_git()` 辅助函数封装，提供了统一的错误处理（检查 exit_code）和安全转义（`shlex.quote()`）；`commit_and_open_pr` 工具将完整的 Git 工作流封装为单一原子操作，支持 Conventional Commits 格式的 PR 标题和结构化的 PR body；`open_pr_if_needed` 中间件（`@after_agent`）作为安全网确保代理工作成果不会丢失。分支管理采用 `open-swe/{thread_id}` 命名模式实现唯一性和可追溯性，凭证通过 `write_file` API（而非 Shell echo）写入，由 `cleanup_git_credentials()` 清理。整个设计体现了"确定性兜底，LLM 主导"的分层哲学——让 LLM 专注于创造性的编码工作，让确定性代码负责操作可靠性。

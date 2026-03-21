@@ -147,10 +147,49 @@ Open-SWE 的设计面向三类主要用户：
 在深入各个模块之前，让我们从高层理解 Open-SWE 处理一个任务的完整流程：
 
 1. **任务接收**：Agent 接收一个自然语言描述的软件工程任务和目标代码仓库
-2. **环境初始化**：克隆仓库、设置工作目录、加载配置
+2. **环境初始化**：克隆仓库、设置工作目录、加载 `AGENTS.md` 配置
 3. **任务规划**：分析任务需求，制定解决方案的步骤计划
-4. **迭代执行**：按照计划，交替进行代码分析、代码编辑、测试验证
-5. **结果输出**：生成最终的 Git patch，包含所有文件变更
+4. **迭代执行**：按照 Understand → Implement → Verify 循环执行
+5. **提交结果**：调用 `commit_and_open_pr` 生成 Draft PR，通知触发方
+
+```
+任务完整生命周期
+
+外部 Issue 触发
+      |
+      v  webapp.py 接收 Webhook
++---------------------+
+| 签名验证             |
+| generate_thread_id  |   ← SHA256 确定性 ID
+| BackgroundTask 启动 |
++---------------------+
+      |
+      v  LangGraph runs.create()
++---------------------+
+| 沙箱创建/复用        |
+| 仓库克隆/拉取        |
+| AGENTS.md 读取       |
++---------------------+
+      |
+      v  Agent 主循环开始
++---------------------+
+| Planner: 生成计划    |
++---------------------+
+      |
+      v  (循环)
++---------------------+
+| Agent: LLM 推理      |  ← claude-opus-4-6, max_tokens=20K
+| Tools: 执行工具调用  |  ← grep/read/write/execute/git
+| 中间件: 检查消息队列 |  ← 用户可中途注入指令
++---------------------+
+      |
+      v  任务完成
++---------------------+
+| commit_and_open_pr  |  ← Draft PR
+| 平台通知             |  ← GitHub/Slack/Linear 评论
+| 发送 Trace URL       |  ← LangSmith 链接
++---------------------+
+```
 
 ```python
 # open_swe/agent/graph.py
@@ -206,6 +245,140 @@ def build_agent_graph() -> StateGraph:
 3. **Tools** 节点并发执行工具调用，将结果以 ToolMessage 返回给 Agent
 4. Agent 与 Tools 形成 ReAct 循环，直到任务完成或触发安全终止条件
 
+## 整体系统架构
+
+在深入各模块之前，我们先从鸟瞰视角理解 Open-SWE 各组件之间的完整交互关系。
+
+```
+外部触发源                    主服务层                      执行层
+                          +--------------+
+ GitHub Issue/PR   -----> |              |  ------>  +----------------+
+ Slack @mention    -----> |  webapp.py   |           | LangGraph Agent |
+ Linear Comment    -----> |  (FastAPI)   |           | (StateGraph)    |
+                          |              |  <------  |                 |
+                          +------+-------+           +-------+--------+
+                                 |                           |
+                     Webhook     |  LangGraph SDK            |  Deep Agents 框架
+                     验证 &      |  runs.create()            |
+                     签名校验    v                           v
+                          +------+-------+  thread_id  +----+-------+
+                          | LangGraph    | <---------> | Sandbox    |
+                          | Server       |             | Backend    |
+                          | (Planner +   |             | (Modal /   |
+                          |  Agent Loop) |             |  LangSmith |
+                          +--------------+             |  / Local)  |
+                                                       +------------+
+                                                            |
+                                                   文件读写 / 命令执行
+                                                            |
+                                                       +-----------+
+                                                       | GitHub    |
+                                                       | Repo Clone|
+                                                       +-----------+
+```
+
+**组件交互要点：**
+
+1. `webapp.py` 接收三种外部事件（GitHub / Slack / Linear），验证签名后以 BackgroundTask 异步启动处理。
+2. 每个事件映射到一个确定性的 `thread_id`（由 issue ID 的 SHA256 哈希生成），确保同一 issue 的多次触发复用同一个对话线程。
+3. LangGraph SDK 的 `runs.create()` 将任务转发到运行 StateGraph 的 Agent 服务。
+4. Deep Agents 框架在 Agent 和 Sandbox 之间提供文件操作、Shell 执行等内置工具。
+5. Sandbox 后端（可选 LangSmith / Modal / Daytona / Runloop / Local）提供隔离的 Linux 容器，所有代码修改都在其中完成。
+
+**设计取舍：为什么用 BackgroundTask 而非同步处理？**
+
+Webhook 端点必须在 3 秒内响应，否则 GitHub/Slack/Linear 会认为超时并重试。但 Agent 一次完整任务可能需要 5-30 分钟。通过 `background_tasks.add_task(process_xxx, ...)` 立即返回 HTTP 200，再异步运行 Agent，彻底解耦了"接受任务"和"执行任务"两个阶段。代价是错误处理变得复杂——BackgroundTask 中的异常无法直接返回给调用方，必须通过发送 GitHub/Slack/Linear 评论来通知用户。
+
+```python
+# 文件: agent/webapp.py L574-580
+# 立即响应 Webhook，不等待 Agent 完成
+background_tasks.add_task(process_github_issue, payload, event_type)
+return {"status": "accepted", "message": "Processing GitHub issue event"}
+```
+
+## Thread ID 的确定性设计
+
+Open-SWE 的 thread_id 生成策略是整个系统可靠性的关键：
+
+```python
+# 文件: agent/webapp.py L202-210
+def generate_thread_id_from_github_issue(issue_id: str) -> str:
+    """Generate a deterministic thread ID from a GitHub issue ID."""
+    hash_bytes = hashlib.sha256(f"github-issue:{issue_id}".encode()).hexdigest()
+    return (
+        f"{hash_bytes[:8]}-{hash_bytes[8:12]}-{hash_bytes[12:16]}-"
+        f"{hash_bytes[16:20]}-{hash_bytes[20:32]}"
+    )
+```
+
+**设计取舍：确定性 ID vs. 随机 UUID**
+
+如果使用随机 UUID，同一个 Issue 的两次 Webhook 触发会创建两个独立的 Agent 线程，导致重复工作甚至冲突的代码变更。确定性 ID 确保所有来自同一 issue 的事件（初始触发、后续评论、PR 审查）都路由到同一个对话线程，Agent 可以看到完整的上下文。代价是 ID 可预测性——恶意用户如果知道 issue ID 可以推算出 thread ID，但这在 LangGraph 的权限模型下并不构成安全威胁。
+
+**设计取舍：为什么区分三种触发源（GitHub / Slack / Linear）？**
+
+三种平台有不同的身份验证机制、不同的内容格式（Markdown vs. Slack mrkdwn vs. Linear 自定义格式），以及不同的回复工具（`github_comment` vs. `slack_thread_reply` vs. `linear_comment`）。统一为一种格式会丢失平台特有的上下文（如 GitHub 的 PR 评审线程、Slack 的 thread_ts）。分别处理让每种平台的集成都能做到最优，系统提示中也针对性地指导 Agent 使用正确的回复工具。
+
+## 任务队列机制：处理并发请求
+
+当 Agent 正在执行任务时，如果同一线程收到新的触发消息，系统不会丢弃或启动新 Agent，而是将消息存入队列：
+
+```python
+# 文件: agent/webapp.py（queue 写入逻辑概念化）
+async def queue_message_for_thread(thread_id: str, message_content) -> bool:
+    """Queue a message for a thread that is currently active."""
+    langgraph_client = get_client(url=LANGGRAPH_URL)
+    namespace = ("queue", thread_id)
+    key = "pending_messages"
+    
+    # FIFO 追加到已有队列
+    existing_messages = []
+    try:
+        existing_item = await langgraph_client.store.get_item(namespace, key)
+        if existing_item:
+            existing_messages = existing_item["value"].get("messages", [])
+    except Exception:
+        pass
+    
+    existing_messages.append({"content": message_content})
+    await langgraph_client.store.put_item(namespace, key, {"messages": existing_messages})
+    return True
+```
+
+在 Agent 的每轮 LLM 调用之前，`check_message_queue_before_model` 中间件会检查并注入这些排队消息。这形成了一个"异步信箱"——用户可以在 Agent 工作过程中发送补充指令，Agent 在下一个推理循环时自然感知到这些更新。
+
+## 目标用户与使用场景
+
+Open-SWE 面向三类核心用户，每类用户关注不同的系统层面：
+
+**研究者**：通过可插拔的中间件（`middleware=[]`）和可替换的 LLM（`make_model()`），快速对比不同 Agent 设计决策的效果（如"有规划 vs. 无规划"、"有错误中间件 vs. 无"），在 SWE-bench 上获得客观的量化结论。
+
+**平台开发者**：复用 Open-SWE 的 Webhook 处理层（`webapp.py`）和 Agent 运行层（`server.py`），只需配置 `SANDBOX_TYPE`、`GITHUB_APP_ID` 等环境变量，即可快速将自动化编码能力集成到自己的平台（Linear Workspace、Slack App、GitHub App）。
+
+**Agent 爱好者**：通过阅读 Open-SWE 源码，学习如何构建生产级 Agent——从 `webapp.py` 的 Webhook 验证到 `server.py` 的沙箱管理，从 `middleware/` 的横切逻辑到 `tools/` 的工具封装，每个模块都是 Agent 工程化的教科书级示例。
+
+Open-SWE 不是一个面向终端用户的产品，而是一个面向构建者的平台——它提供的是一套可以在其上构建产品的基础设施和参考实现。
+
+## Sandbox 后端多样性
+
+Open-SWE 支持五种 Sandbox 后端，通过 `SANDBOX_TYPE` 环境变量切换：
+
+```
+SANDBOX_TYPE    适用场景                  特点
+──────────────────────────────────────────────────────
+langsmith       LangSmith 托管评估         与 LangSmith Trace 深度集成
+modal           生产部署，弹性扩容          按需计费，冷启动 5-15s
+daytona         企业内部部署              支持有状态 Session
+runloop         Runloop 云平台用户         原生 PR Review 工作流支持
+local           本地开发测试              零云费用，适合快速迭代
+```
+
+这种多后端设计是 Open-SWE "厂商无关"哲学的体现。无论是 LangSmith 的便捷集成、Modal 的弹性扩容，还是本地的零成本调试，都能通过修改单个环境变量来切换，无需改动任何代码。`SandboxBackendProtocol` 协议层（`deepagents/backends/protocol.py`）定义了统一接口，`SANDBOX_FACTORIES` 字典（`agent/utils/sandbox.py`）管理各后端的工厂函数，`create_sandbox()` 在运行时动态选择实现。
+
 ## 本章小结
 
-本章介绍了 Open-SWE 项目的全貌。它是一个基于 LangGraph 构建的开源异步编码 Agent，旨在自主完成软件工程任务。其设计遵循四个核心原则：异步优先、状态图编排、工具导向、可评估。与 SWE-Agent 和 Devin 相比，Open-SWE 在开源性、可扩展性和生态集成方面具有独特优势。在接下来的章节中，我们将逐层深入，从代码仓库结构开始，一步步剖析这个 Agent 系统的每一个关键设计决策。
+本章介绍了 Open-SWE 的全貌：一个基于 LangGraph 的开源异步编码 Agent，通过 GitHub App / Slack App / Linear Webhook 三种触发方式接收任务，在隔离的沙箱环境中自主完成代码修改并提交 Draft PR。系统架构由 FastAPI Webhook 服务（`webapp.py`）、LangGraph Agent 服务（`server.py`）、Deep Agents 工具框架和可插拔 Sandbox 后端四层构成。确定性 thread_id（SHA256 哈希）保证同一任务的对话连续性，消息队列中间件处理运行中的并发请求，安全网中间件确保 Agent 工作成果不丢失。后续章节将从代码仓库结构开始，逐层深入剖析每个关键组件的设计决策。
+
+## 本章小结
+
+本章介绍了 Open-SWE 项目的全貌。它是一个基于 LangGraph 构建的开源异步编码 Agent，旨在自主完成软件工程任务。其设计遵循四个核心原则：异步优先、状态图编排、工具导向、可评估。与 SWE-Agent 和 Devin 相比，Open-SWE 在开源性、可扩展性和生态集成方面具有独特优势。系统架构由 FastAPI Webhook 服务（`webapp.py`）、LangGraph Agent 服务、Deep Agents 框架和 Sandbox 后端四层构成，通过确定性 thread_id 机制保证同一任务的对话连续性，通过消息队列机制处理并发请求。在接下来的章节中，我们将逐层深入，从代码仓库结构开始，一步步剖析这个 Agent 系统的每一个关键设计决策。

@@ -101,18 +101,40 @@ grep("from.*models.*import", path="src/", include="*.py")
 
 ### 核心流程
 
-代码搜索遵循从宏观到微观的渐进式深入流程：
+代码搜索遵循从宏观到微观的渐进式深入流程，每步缩小搜索范围并提升信息密度：
 
 ```
-+-------+      +---------+      +------------+      +--------------+
-|  ls   | ---> |  grep   | ---> | read_file  | ---> | AST analysis |
-| 项目  |      | 关键词  |      | 文件详情   |      | 结构化理解   |
-| 结构  |      | 搜索    |      | 阅读       |      | 函数/类定义  |
-+-------+      +---------+      +------------+      +--------------+
-    |               |                 |                    |
-    v               v                 v                    v
- 了解目录       定位候选          理解上下文          精确掌握
- 布局与模块     文件与行号        与逻辑              语法结构
+任务开始：了解 Bug 涉及哪个模块？
+     |
+     v  阶段 1：宏观浏览（token 消耗最少）
++---------+
+|  ls(".")  |  → 发现 src/, tests/, docs/ 目录
++---------+
+     |  目录已知
+     v  阶段 2：模块定位
++--------------------+
+| ls("src/")          |  → 发现 auth/, models/, views/ 子目录
+| glob("src/**/*.py") |  → 列出所有 Python 文件
++--------------------+
+     |  文件列表已知
+     v  阶段 3：关键词搜索
++----------------------------------+
+| grep("ConnectionTimeout",        |
+|       path="src/", include="*.py")|  → 返回文件:行号:内容
++----------------------------------+
+     |  找到候选文件（3-5个）
+     v  阶段 4：阅读目标文件
++----------------------------------+
+| read_file("src/auth/connection.py") |
++----------------------------------+
+     |  理解实现逻辑
+     v  阶段 5：追踪调用链（可选）
++-----------------------------------+
+| grep("ConnectionTimeout\\(",       |
+|      path="src/", include="*.py") |  → 找到所有调用位置
++-----------------------------------+
+     |  上下游完全理解
+     v  开始 Implement 阶段
 ```
 
 每一步的输出范围逐渐缩小，信息密度逐渐提高，最终在最少的 token 消耗下建立对目标代码的完整理解。
@@ -148,19 +170,20 @@ grep(r"from\s+langchain", path="agent/", include="*.py")
 在 Open-SWE 自身的代码中，我们可以看到用 Shell 执行搜索命令的实际例子：
 
 ```python
-# agent/server.py（在沙箱中验证 Git 仓库）
-is_git_repo = await loop.run_in_executor(
-    None, is_valid_git_repo, sandbox_backend, repo_dir
-)
-
-# agent/utils/github.py（is_valid_git_repo 的实现）
-def is_valid_git_repo(sandbox_backend, repo_dir: str) -> bool:
-    """Check if a directory is a valid git repository."""
-    result = sandbox_backend.execute(
-        f"cd {shlex.quote(repo_dir)} && git rev-parse --is-inside-work-tree"
-    )
-    return result.exit_code == 0 and "true" in result.output.lower()
+# 文件: agent/utils/github.py L22-27
+def is_valid_git_repo(sandbox_backend: SandboxBackendProtocol, repo_dir: str) -> bool:
+    """Check if directory is a valid git repository."""
+    git_dir = f"{repo_dir}/.git"
+    safe_git_dir = shlex.quote(git_dir)
+    result = sandbox_backend.execute(f"test -d {safe_git_dir} && echo exists")
+    return result.exit_code == 0 and "exists" in result.output
 ```
+
+注意这里使用了 `test -d` + `echo exists` 的模式而非 `git rev-parse --is-inside-work-tree`——前者更快（无需启动 git 进程）且在非完整 git 环境（如只有 `.git` 目录没有 git 可执行文件）下也能工作。这体现了实际搜索/检测命令的工程化考量：选择最小依赖、最快执行的检测方式。
+
+**设计取舍：为什么使用 `grep` 而非 `ripgrep`（rg）或 `ack`？**
+
+`ripgrep` 在性能上比 `grep` 快 2-10 倍，并且默认跳过 `.git` 目录和二进制文件。但 `grep` 是 Linux 标准工具，100% 确定在所有沙箱镜像中存在，而 `ripgrep` 需要额外安装。对于 Agent 的使用场景，代码库规模通常在数千到数十万行之间，`grep` 的搜索时间在 0.1-2 秒之间，性能差异对 Agent 体验几乎无感知。在沙箱环境中，减少依赖比优化搜索速度更重要。
 
 ## 9.4 文件过滤：缩小搜索范围
 
@@ -346,8 +369,55 @@ Open-SWE 通过以下机制管理这种平衡：
 2. **结果截断**：超过一定数量的匹配结果会被截断，提示代理细化搜索。
 3. **渐进式深入**：先 `glob` 或 `ls` 浏览结构，再 `grep` 搜索关键词，最后 `read_file` 读取完整文件。每一步逐渐深入，避免一次性加载过多信息。
 
+**搜索工具的 Token 成本对比：**
+
+```
+工具调用               平均输出 tokens    适用阶段
+─────────────────────────────────────────────────────
+ls(".")               50-200 tokens     初始探索
+glob("**/*.py")       100-500 tokens    文件发现
+grep("keyword", -C3)  200-2000 tokens   关键词定位
+read_file("path")     500-10000 tokens  深度理解
+```
+
+从左到右成本递增，但信息价值也递增。系统提示中"先 ls/glob，后 grep，最后 read_file"的隐含策略，正是引导 Agent 遵循这个成本曲线，避免过早使用高成本工具。
+
 这种渐进式搜索策略与 LLM 的工作方式高度契合。LLM 每一步可以基于上一步的结果做出更精确的搜索决策，就像人类开发者在 IDE 中逐步缩小搜索范围一样。这比一次性 dump 整个代码库到上下文窗口要高效得多——不仅节省 token 成本，还提高了 LLM 的推理质量。
+
+## 9.10 搜索结果在 Agent 决策循环中的角色
+
+搜索不只是信息收集，它是 Agent 决策循环的核心驱动力。每次搜索结果都会更新 Agent 的"工作假设"，推动下一步行动：
+
+```
+用户任务："fix: ConnectionPool exhausted in high concurrency"
+      |
+      v  搜索阶段（建立工作假设）
+grep("ConnectionPool", include="*.py")
+→ 发现: src/db/pool.py:42 class ConnectionPool
+→ 工作假设更新："问题在 db/pool.py"
+      |
+      v  深入阶段（验证假设）
+read_file("src/db/pool.py")
+→ 发现: max_connections=10 硬编码
+→ 工作假设更新："需要改为可配置参数"
+      |
+      v  影响分析（确认修改范围）
+grep("ConnectionPool\\(", include="*.py")
+→ 发现: 3个调用点，均未传 max_connections
+→ 工作假设确认："只需改 pool.py + 3处调用"
+      |
+      v  实现
+edit_file("src/db/pool.py", ...)  # 添加 max_connections 参数
+edit_file("src/api/handler.py", ...) # 更新调用
+...
+```
+
+这个迭代的"搜索 → 假设更新 → 验证 → 搜索"循环是 Open-SWE 的 Understand 阶段的本质。系统提示强调"探索相关文件后再修改"，正是为了保证这个循环充分完成后再进入 Implement 阶段。
+
+**设计取舍：搜索时是否应该缓存结果以节省重复搜索的开销？**
+
+理论上，同一个 `grep` 命令在 Agent 一次运行内执行两次，第二次可以直接返回缓存结果。但 Open-SWE 没有实现搜索缓存，原因是：Agent 在两次相同搜索之间可能已经修改了文件（Implement 阶段），缓存结果会返回过时数据，导致 Agent 基于错误的"搜索结果"做出决策。对于写后读一致性要求极高的场景（Agent 修改代码 → 立即搜索验证修改），不缓存是正确的选择。沙箱中的 `grep` 执行通常只需 100-500ms，节省这个开销的收益远低于引入状态不一致的风险。
 
 ## 本章小结
 
-本章分析了 Open-SWE 代码搜索与导航的完整体系。`grep` 工具提供了快速、灵活的文本搜索能力，支持正则表达式和文件过滤；`glob` 和 `ls` 工具提供了目录浏览和文件发现能力；通过 `execute` 工具在沙箱中运行 AST 分析脚本，代理还可以进行结构化的代码导航。搜索策略遵循"从宏观到微观"的原则，先理解项目结构，再精确定位目标代码。搜索结果的格式化和截断机制确保了 LLM 上下文窗口的有效利用。`AGENTS.md` 配置文件让项目维护者可以向代理提供搜索线索，进一步提升定位效率。文本搜索和结构化搜索各有所长，互为补充——前者适用于快速关键词定位，后者适用于理解代码语法结构和依赖关系。
+本章分析了 Open-SWE 代码搜索与导航的完整体系。`grep` 工具（通过 `execute` 调用 Linux 原生 grep）提供了零配置、即时生效的文本搜索能力，支持正则表达式和 `--include` 文件过滤；`glob` 和 `ls` 工具提供了目录浏览和文件发现能力；通过 `execute` 工具在沙箱中运行 Python AST 分析脚本，代理还可以进行结构化的代码导航。搜索策略遵循"从宏观到微观"的五阶段原则（`ls` → `glob` → `grep` → `read_file` → AST analysis），先理解项目结构，再精确定位目标代码。`AGENTS.md` 配置文件（由 `agent/utils/agents_md.py` 读取并注入系统提示）让项目维护者可以向代理提供目录结构线索，进一步提升定位效率。实际中使用 `test -d` 模式（`agent/utils/github.py` L22-27）而非 git 命令验证仓库存在，体现了"最小依赖"的工程原则。文本搜索和结构化搜索各有所长，互为补充——前者适用于快速关键词定位，后者适用于理解代码语法结构和依赖关系。不缓存搜索结果是保证写后读一致性的刻意设计。

@@ -518,6 +518,38 @@ logger.exception("Failed to create sandbox or clone repo")
 
 `logger.exception` 的使用确保了即使异常被 `ToolErrorMiddleware` 吞掉，完整的堆栈追踪仍然记录在日志中，便于开发者事后分析。与 LangSmith 的集成提供了更高层次的可观测性——每个工具调用的输入、输出、延迟和错误都可以在 LangSmith dashboard 中追踪。
 
+## 错误处理的关键设计取舍
+
+**设计取舍：ToolErrorMiddleware 为什么把异常转为 ToolMessage 而非直接 raise？**
+
+直接 raise 会让 LangGraph 的图执行引擎感知到异常并终止整个 Agent 运行——这对单次工具失败来说代价太高。但将所有异常都转为"可恢复信号"（ToolMessage with status="error"）也有风险：某些异常（如 OOM 或沙箱被强制销毁）是不可恢复的，LLM 可能会在一个永远失败的工具上无限重试。Open-SWE 通过两层保护解决这个问题：ToolErrorMiddleware 处理可恢复的工具异常，递归限制（1000 步）作为不可恢复情况的终极安全阀。
+
+**设计取舍：沙箱重建使用哨兵值（`SANDBOX_CREATING`）而非锁（`asyncio.Lock`）协调并发？**
+
+`asyncio.Lock` 是 Python 协程并发的标准互斥机制，更直接易理解。但在 Agent 的使用场景下，哨兵值有两个优势：第一，`SANDBOX_CREATING` 状态是持久化在字典中的（即使 async 上下文切换也不会丢失），而 Lock 在异常情况下可能死锁；第二，哨兵值允许等待者通过轮询（`while SANDBOX_BACKENDS[id] == SANDBOX_CREATING`）来等待，每次等待间隙可以检查超时条件（`SANDBOX_CREATION_TIMEOUT`），这比 Lock 的阻塞等待更灵活。代价是需要手动实现等待逻辑，代码比 `async with lock:` 更复杂。
+
+**设计取舍：为什么对 Git 命令输出截断为 200 字符而非让 LLM 看到完整错误？**
+
+完整的 Git 错误输出（特别是网络错误时的详细 SSL 栈追踪）可能有数千行，会占用大量 context window。截断为 200 字符的目的是：保留错误类型和关键信息（通常在前几行），同时控制 token 消耗。
+
+```python
+# 文件: agent/utils/github.py L15-22（截断逻辑）
+def _run_git(sandbox_backend, repo_dir: str, command: str) -> ExecuteResponse:
+    result = sandbox_backend.execute(f"cd {repo_dir} && {command}")
+    if result.exit_code != 0:
+        raise RuntimeError(
+            f"Git command failed (exit code {result.exit_code}): "
+            f"{result.output[:200] if result.output else ''}"  # 截断为 200 字符
+        )
+    return result
+```
+
+200 字符足以包含"fatal: repository '...' not found"或"error: failed to push some refs"这类关键错误信息，让 LLM 理解失败原因并采取相应措施。
+
+**设计取舍：为什么错误消息的 `status="error"` 字段比 `content` 中的文本更重要？**
+
+LLM 在解析 ToolMessage 时，主要依赖 `content` 字段的文本内容来理解发生了什么。但 `status="error"` 字段是给 LangGraph 框架用的元数据——框架可以基于此字段做路由决策（例如，在测试模式下遇到工具错误时立即终止）。区分"人看的内容"（content 文本）和"机器看的元数据"（status 字段）是工具接口设计的良好实践，两者服务于不同的消费者。
+
 ## 本章小结
 
-本章深入分析了 Open-SWE 的错误处理与重试机制。`ToolErrorMiddleware` 是整个错误处理体系的核心，它将任何工具执行异常转化为 LLM 可理解的结构化错误消息，使代理能够自主分析和应对失败。沙箱连接中断通过自动重建机制恢复，并发创建通过哨兵值和轮询等待机制协调。Git 操作的错误处理包括输出截断防止内存溢出和 PR 冲突的优雅回退。中间件按严重程度分级处理错误——关键错误（工具执行失败）被转化为反馈信号，非关键错误（消息队列检查失败）被静默吞掉。底层的 LLM API 和沙箱 SDK 提供了指数退避重试机制。整个设计的核心哲学是"让代理从错误中学习"——错误不是终止条件，而是驱动代理自我修正的反馈信号，这种能力正是自主编程代理最核心的价值所在。
+本章深入分析了 Open-SWE 的错误处理与重试机制。`ToolErrorMiddleware`（`agent/middleware/tool_error_handler.py`）是整个错误处理体系的核心，它将任何工具执行异常转化为 LLM 可理解的结构化 ToolMessage（`status="error"`），使代理能够自主分析和应对失败。沙箱连接中断通过 `_recreate_sandbox()`（`agent/server.py`）自动重建，并发创建通过哨兵值 `SANDBOX_CREATING` 和轮询等待机制协调。Git 操作的错误处理通过截断输出（200 字符）防止内存溢出（`agent/utils/github.py` 的 `_run_git`），PR 冲突通过 `_find_existing_pr` 优雅回退。中间件按严重程度分级处理错误——关键错误（工具执行失败）被转化为反馈信号，非关键错误（消息队列检查失败）被静默吞掉。底层提供了指数退避 + 随机抖动的重试机制防止"惊群效应"。整个设计的核心哲学是"让代理从错误中学习"——错误不是终止条件，而是驱动代理自我修正的反馈信号。

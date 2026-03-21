@@ -501,6 +501,34 @@ async def monitor_agent_health():
         await asyncio.sleep(300)  # 每 5 分钟检查一次
 ```
 
+## 可观测性系统的关键设计取舍
+
+**设计取舍：为什么选择 LangSmith 而非 OpenTelemetry + 自建基础设施？**
+
+OpenTelemetry（OTel）是业界通用的可观测性标准，支持接入 Jaeger、Zipkin、Grafana Tempo 等任意后端。LangSmith 是 LangChain 的专有产品，存在厂商锁定风险。但 LangSmith 提供了三个 OTel 方案无法开箱即用的能力：LLM-aware 的 trace 格式（原生展示 prompt/completion/token 而非通用 span）、与 LangGraph 图结构的深度集成（trace 自动按节点分组）、以及可共享的 trace URL（直接发送给用户作为进度报告）。对于 AI Agent 这个特定领域，专用可观测性工具的语义理解价值远超通用 OTel 的可移植性。
+
+**设计取舍：为什么通过 Trace URL 主动分享给用户，而非只让开发者内部可见？**
+
+大多数可观测性系统是"内向的"——只有开发者和运维人员能看到 trace 数据。Open-SWE 将 trace URL 直接发送给任务触发者（通过 `post_linear_trace_comment` 或 `post_slack_trace_reply`），让用户实时观察 Agent 的工作过程。这是一个"透明度优先"的取舍：用户可以看到 Agent 在做什么（增强信任），也可以更快地发现 Agent 是否偏离预期（减少等待时间）。代价是用户需要理解 LangSmith 界面，且 trace 中可能包含敏感的代码内容。
+
+**设计取舍：为什么在 Trace 中包含完整的工具输出而非摘要？**
+
+LangSmith trace 记录了完整的工具输入和输出，包括 Shell 命令的完整 stdout/stderr（可能有数千行）。替代方案是只记录摘要（如"pytest: 15 passed, 1 failed"）。完整记录的优势是调试时可以精确复现 Agent 所看到的信息；摘要的优势是减少存储成本和 trace 加载速度。Open-SWE 选择完整记录，因为在调试"Agent 为什么做出了错误决策"时，差一个字符的输出可能就是根本原因。存储成本相比调试效率来说不是主要考量。
+
+**设计取舍：Trace URL 生成为什么要捕获所有异常而不是让错误传播？**
+
+```python
+# 文件: agent/utils/langsmith.py（概念化）
+def get_langsmith_trace_url(run_id: str) -> str | None:
+    try:
+        return _compose_url(run_id)
+    except Exception:
+        logger.warning("Failed to generate trace URL")
+        return None  # 静默失败，不影响主流程
+```
+
+Trace URL 生成是一个"锦上添花"的功能，其失败（如环境变量未配置）不应该影响 Agent 的主要工作流。如果让异常传播，一个错误配置的 LangSmith 环境会导致所有 Linear/Slack 通知失败。通过静默返回 `None` 并在上层检查 `if trace_url`，可观测性的可用性不影响 Agent 的功能完整性。这是"可观测性应该是辅助功能"原则的实践。
+
 ## 本章小结
 
-可观测性是 Open-SWE 从实验项目走向生产系统的关键能力。通过深度集成 LangSmith，Open-SWE 实现了从单次 LLM 调用到完整任务执行的全链路追踪。层次化的 trace 结构与 LangGraph 的图执行模型天然对齐，使得每一步编排都是可审计的。回调处理器机制实现了零配置的自动追踪，确保没有盲点。trace URL 的实时分享让用户能够观察 Agent 的工作过程，增强了人机协作的透明度。性能指标和成本分析为持续优化提供了数据基础。对于任何计划在生产环境中部署 AI Agent 的团队来说，建立完善的可观测性系统不是可选的——它是必须的。
+可观测性是 Open-SWE 从实验项目走向生产系统的关键能力。通过深度集成 LangSmith，Open-SWE 实现了从单次 LLM 调用到完整任务执行的全链路追踪。层次化的 trace 结构与 LangGraph 的图执行模型天然对齐，使得每一步编排都是可审计的。`get_langsmith_trace_url()` 的静默失败设计（`agent/utils/langsmith.py`）确保可观测性基础设施的问题不影响 Agent 主功能。trace URL 的实时分享（通过 `post_linear_trace_comment` / `post_slack_trace_reply`）让用户能够观察 Agent 的工作过程，是"透明度优先"哲学的体现。性能指标和成本分析为持续优化提供了数据基础。对于任何计划在生产环境中部署 AI Agent 的团队来说，建立完善的可观测性系统不是可选的——它是必须的。

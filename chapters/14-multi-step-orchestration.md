@@ -32,26 +32,51 @@ For non-code tasks:
 
 ### 核心流程
 
-编排循环的每一轮实际执行流程如下：
+编排循环的每一轮实际执行流程（含中间件插入点）：
 
 ```
-+---------------------+     +------------------+     +---------------------+
-| before_model 中间件 +---->| Model Inference  +---->| after_model 中间件  |
-| (检查消息队列)       |     | (LLM 推理)       |     | (验证输出非空)       |
-+---------------------+     +------------------+     +----------+----------+
-                                                                |
-                          +-------------------------------------+
-                          |
-                          v
-                 +--------+---------+     +---------------------+
-                 | Tool Execution   +---->| ToolErrorMiddleware |
-                 | (执行工具调用)    |     | (捕获/格式化错误)    |
-                 +--------+---------+     +----------+----------+
-                                                     |
-                          +------------------------------+
-                          |
-                          v
-                   Loop (回到 before_model，直到模型决定结束)
+                                     一次完整的 Agent 运行
+  ┌─────────────────────────────────────────────────────────────────┐
+  │                                                                   │
+  │  HTTP Webhook → webapp.py → langgraph_client.runs.create()       │
+  │                                     |                             │
+  │                                     v                             │
+  │                          ┌──────────────────┐                    │
+  │            ┌─────────────| @before_model     |                    │
+  │            │ [注入排队消息]| check_message_   |                    │
+  │            │             | queue_before_     |                    │
+  │            │             | model()           |                    │
+  │            │             └────────┬─────────┘                    │
+  │            │                      │                               │
+  │            │                      v                               │
+  │            │             ┌──────────────────┐                    │
+  │            │             | LLM 推理          |                    │
+  │            │             | (claude-opus-4-6) |                    │
+  │            │             └────────┬─────────┘                    │
+  │            │                      │                               │
+  │            │             ┌────────v─────────┐                    │
+  │            │             | @after_model      |                    │
+  │            │  [防止空消息] | ensure_no_empty_ |                    │
+  │            │             | msg()             |                    │
+  │            │             └────────┬─────────┘                    │
+  │            │                      │                               │
+  │            │             has_tool_calls?                           │
+  │            │               /           \                           │
+  │            │             Yes            No (任务完成)              │
+  │            │              │              │                         │
+  │            │   ┌──────────v──────┐       │                        │
+  │            │   | Tool Execution  |       │                        │
+  │            │   | (并发执行多个   |       │                        │
+  │            │   |  工具调用)      |       v                        │
+  │            │   └────────┬────────┘  ┌───────────────┐            │
+  │            │            │           | @after_agent   |            │
+  │            │   ┌────────v────────┐  | open_pr_if_   |            │
+  │            │   |ToolErrorMiddle-|  | needed()       |            │
+  │            │   |ware: 异常→     |  | (安全网)        |            │
+  │            │   |ToolMessage     |  └───────────────┘            │
+  │            │   └────────┬────────┘                               │
+  │            └────────────┘ (循环)                                  │
+  └─────────────────────────────────────────────────────────────────┘
 ```
 
 ### 模块关系
@@ -63,30 +88,53 @@ For non-code tasks:
 | @before_model | `check_message_queue_before_model` | 注入排队中的用户消息 |
 | @after_model | `ensure_no_empty_msg` | 防止空轮次导致图意外终止 |
 | 工具执行阶段 | `ToolErrorMiddleware` | 捕获工具异常，转为结构化错误消息 |
-| @after_agent | `open_pr_after_agent` | 安全网：确保未提交的变更不会丢失 |
+| @after_agent | `open_pr_if_needed` | 安全网：确保未提交的变更不会丢失 |
 
 **设计取舍：** Open-SWE 选择了 prompt-guided（提示词引导）的任务框架，而非 code-enforced（代码强制）的固定步骤序列。提示词引导的优势在于灵活性——Agent 可以根据实际情况跳过步骤、回溯或重新规划；劣势在于 Agent 可能偏离预期流程。代码强制的方式可以提供更强的确定性和可审计性，但会剥夺 Agent 处理非线性任务的能力。Open-SWE 通过中间件（如 `ensure_no_empty_msg` 和 `open_pr_after_agent`）在关键边界上施加硬约束，在两者之间取得平衡：核心流程由 LLM 自主决策，关键安全网由代码保障。
 
 ## 14.2 LangGraph 的图执行模型
 
-Open-SWE 的核心编排逻辑建立在 LangGraph 之上。与传统的 ReAct（Reasoning + Acting）循环不同，LangGraph 将 Agent 的执行流程建模为有向图（directed graph），其中节点代表操作，边代表状态转换：
+Open-SWE 的核心编排逻辑建立在 LangGraph 之上。与传统的 ReAct（Reasoning + Acting）循环不同，LangGraph 将 Agent 的执行流程建模为有向图（directed graph），其中节点代表操作，边代表状态转换。
+
+在 `agent/server.py` 中，`create_deep_agent()` 内部构建的图结构如下：
 
 ```python
-# agent/server.py（概念化的图结构）
-from langgraph.graph import StateGraph
+# 文件: agent/server.py L44-65（核心初始化）
+from deepagents import create_deep_agent
 
-# Deep Agent 内部构建的图结构包含：
-# - model_node: 调用 LLM 生成下一步动作
-# - tool_node: 执行工具调用
-# - middleware_nodes: 在关键位置插入中间件
-
-# 状态转换逻辑：
-# model_node -> tool_node (当模型产生工具调用时)
-# tool_node -> model_node (工具执行完成后)
-# model_node -> END (当模型决定任务完成时)
+return create_deep_agent(
+    model=make_model("anthropic:claude-opus-4-6", temperature=0, max_tokens=20_000),
+    system_prompt=construct_system_prompt(
+        repo_dir,
+        linear_project_id=linear_project_id,
+        linear_issue_number=linear_issue_number,
+        agents_md=agents_md,
+    ),
+    tools=[
+        http_request,    # HTTP API 调用
+        fetch_url,       # 网页内容获取
+        commit_and_open_pr,    # Git 提交 + PR 创建
+        linear_comment,        # Linear 平台评论
+        slack_thread_reply,    # Slack 线程回复
+        github_comment,        # GitHub Issue/PR 评论
+    ],
+    backend=sandbox_backend,  # 注入沙箱，提供文件和 Shell 工具
+    middleware=[
+        ToolErrorMiddleware(),             # 工具错误捕获
+        check_message_queue_before_model,  # @before_model
+        ensure_no_empty_msg,               # @after_model
+        open_pr_if_needed,                 # @after_agent
+    ],
+).with_config(config)
 ```
 
+Deep Agents 框架基于 LangGraph 的 `StateGraph` 构建 Agent 图，内置了文件操作和 Shell 执行工具（通过 `backend=sandbox_backend` 注入），并通过中间件系统在关键节点插入行为。
+
 这种图结构的核心优势在于它的可组合性和可中断性。每个节点执行后，LangGraph 会自动保存状态检查点，使得执行可以在任意节点后暂停、恢复，甚至回滚。
+
+**设计取舍：为什么用 Deep Agents 框架而不直接构建 LangGraph 图？**
+
+直接构建 LangGraph 图需要手动实现：工具注册与绑定、文件操作工具、Shell 执行工具、工具调用的并发执行、状态检查点等基础设施。Deep Agents 框架将这些通用能力封装为 `create_deep_agent()` 一行调用，让 Open-SWE 专注于业务逻辑（系统提示、自定义工具、中间件）。代价是对特定框架的依赖——如果 Deep Agents API 发生破坏性变更，需要跟进适配。但在快速迭代阶段，这种"换可维护性为开发速度"的取舍是合理的。
 
 ## 14.3 编排循环的内部机制
 
@@ -399,6 +447,28 @@ Open-SWE 的 Deep Agents 框架支持子 Agent 的生成和编排，实现更高
 
 这种结构化的 trace 数据让你能够精确分析编排过程中的每一步：哪一步花费了最多时间、哪些工具调用最频繁、模型在哪些节点消耗了最多 token。这些信息对于优化编排策略至关重要——我们将在第 16 章详细讨论可观测性。
 
+## 14.12 编排循环的错误预算与降级策略
+
+生产级编排系统必须对各种异常情况有明确的应对策略：
+
+```
+异常类型              处理策略                     实现位置
+─────────────────────────────────────────────────────────────────
+工具执行抛出异常      → ToolMessage(status=error)  ToolErrorMiddleware
+沙箱连接断开          → 重新创建沙箱后重试          server.py _recreate_sandbox
+LLM 返回空消息        → 注入 no_op 工具调用         ensure_no_empty_msg
+消息队列注入失败      → 静默跳过（at-most-once）    check_message_queue
+Agent 未提交变更      → @after_agent 自动提交        open_pr_if_needed
+超过 1000 步递归上限  → 强制终止，LangGraph 抛出    recursion_limit=1000
+LLM API 超时/限流     → LangSmith SDK 内置重试       deepagents 框架层
+```
+
+这个分层的错误处理策略确保了：单个工具失败不会中断 Agent → Agent 超步数时安全终止 → 即使 Agent 崩溃，已完成的文件变更也不会丢失（安全网 PR）。
+
+**设计取舍：为什么不在 `open_pr_if_needed` 中检查变更质量（如运行测试）再提交？**
+
+安全网中间件（`@after_agent`）的触发时机是 Agent 已经结束（无论是正常完成还是异常终止）。在此时运行测试有两个问题：第一，Agent 可能已经因为递归超限或沙箱断开而终止，此时再运行测试可能失败（不是代码质量问题，而是环境问题）；第二，安全网的目标是"保存进度"，不是"确保质量"——提交一个未通过测试的 PR 作为草稿（draft），至少保留了工作成果，让人类可以在此基础上继续。在这里加质量门控会增加安全网本身失败的风险，违背了"安全网应该尽可能简单可靠"的原则。
+
 ## 本章小结
 
-Open-SWE 的多步骤任务编排建立在 LangGraph 的图执行引擎之上，通过提示词引导的任务框架、中间件驱动的编排增强、结构化的错误处理、条件路由机制以及子 Agent 编排，实现了灵活且可靠的复杂任务执行。与简单的 ReAct 循环不同，Open-SWE 的编排模型是一个有状态的、可中断的、可观测的图执行过程。中间件机制（`@before_model`、`@after_model`、`@after_agent`）在不改变核心编排逻辑的前提下注入了关键的辅助行为：消息队列检查、空消息防护、错误恢复和安全网 PR 创建。这种设计使得每一步编排都是可审计的、可恢复的，为构建生产级的自主编码 Agent 提供了坚实的架构基础。
+Open-SWE 的多步骤任务编排建立在 LangGraph 的图执行引擎和 Deep Agents 框架之上，通过 `create_deep_agent()` 一行调用获得了完整的图执行基础设施。编排循环由四层中间件增强：`@before_model` 的消息队列检查（`check_message_queue_before_model`）实现了运行中的需求注入，`@after_model` 的空消息防护（`ensure_no_empty_msg`）防止图意外终止，`ToolErrorMiddleware` 将工具异常转为可恢复的错误消息，`@after_agent` 的安全网（`open_pr_if_needed`）确保变更不会丢失。工具注册通过 `tools=[...]` 列表完成（6 个自定义工具 + Deep Agents 内置文件/Shell 工具），`backend=sandbox_backend` 将所有文件和 Shell 操作绑定到隔离的沙箱环境。分层错误处理策略（从单个工具失败到 Agent 整体崩溃的完整覆盖）是生产级 Agent 可靠性的关键保障。这种设计使得每一步编排都是可审计的、可恢复的，为构建生产级的自主编码 Agent 提供了坚实的架构基础。
